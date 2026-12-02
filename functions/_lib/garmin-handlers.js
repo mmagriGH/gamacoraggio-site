@@ -56,7 +56,7 @@ export const callback = context => run(context, async ({request,env}) => {
     await seal(env,token.access_token),await seal(env,token.refresh_token),
     now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
     JSON.stringify(permissions).slice(0,5000),now,now).run();
-  return html("Garmin connected successfully. Open EnduroStrength and refresh your connection status.");
+  return html("Garmin connected successfully. Return to EnduroStrength; the connection screen will update when the app becomes active.");
 },true);
 export const status = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
