@@ -95,12 +95,28 @@ export async function tokenRequest(env,fields) {
   return data;
 }
 export async function garminAuthorized(url,accessToken,method="GET") {
-  const response=await fetch(url,{
-    method,headers:{"Authorization":"Bearer "+accessToken,"Accept":"application/json"}
-  });
-  if(!response.ok) throw new PublicError("Garmin could not complete the requested operation",502);
+  const operation=url===GARMIN_USER_ID ? "identity lookup" :
+    url===GARMIN_PERMISSIONS ? "permission lookup" :
+    url===GARMIN_REVOKE ? "disconnection" : "API request";
+  let response;
+  try {
+    response=await fetch(url,{
+      method,headers:{"Authorization":"Bearer "+accessToken,"Accept":"application/json"}
+    });
+  } catch {
+    // Do not surface the upstream URL, response body, token or network details.
+    throw new PublicError("Garmin "+operation+" could not reach Garmin (network error).",502);
+  }
+  if(!response.ok) {
+    const status=Number.isInteger(response.status) && response.status>=400 && response.status<=599
+      ? String(response.status) : "unknown";
+    // The stage and numeric status are enough to diagnose permissions/availability.
+    // Never include Garmin's response body, which could contain user information.
+    throw new PublicError("Garmin "+operation+" failed (HTTP "+status+").",502);
+  }
   if(method==="DELETE") return null;
-  return response.json();
+  try { return await response.json(); }
+  catch { throw new PublicError("Garmin "+operation+" returned invalid JSON.",502); }
 }
 export async function connected(env,hash) {
   return env.GARMIN_DB.prepare("SELECT * FROM garmin_connections WHERE device_hash = ?").bind(hash).first();
