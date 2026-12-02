@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {webcrypto} from "node:crypto";
 import {
   PublicError, randomSecret, sha256, pkceChallenge, seal, unseal,
-  requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL
+  requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
+  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS
 } from "../../functions/_lib/garmin-core.js";
 import {trainingGuidance} from "../../functions/_lib/garmin-handlers.js";
 
@@ -81,4 +82,34 @@ test("rejects unsafe or malformed OAuth callback addresses", () => {
   for (const uri of attempts) {
     assert.throws(() => callbackURL({...env,GARMIN_REDIRECT_URI:uri}), e => e.status===503);
   }
+});
+
+// Diagnostics must distinguish upstream stages without exposing Garmin response bodies.
+test("Garmin lookup failures expose only the stage and HTTP status", async () => {
+  const before=globalThis.fetch;
+  try {
+    globalThis.fetch=async () => new Response(JSON.stringify({message:"sensitive Garmin private payload", access_token:"should-not-leak"}),{status:403});
+    await assert.rejects(garminAuthorized(GARMIN_USER_ID,"sensitive-bearer-token"), err =>
+      err instanceof PublicError && err.status===502 &&
+      err.message==="Garmin identity lookup failed (HTTP 403)." &&
+      !err.message.includes("sensitive") && !err.message.includes("private")
+    );
+    globalThis.fetch=async () => new Response("rate limit body", {status:429});
+    await assert.rejects(garminAuthorized(GARMIN_PERMISSIONS,"secret-token"), err =>
+      err instanceof PublicError && err.status===502 &&
+      err.message==="Garmin permission lookup failed (HTTP 429)."
+    );
+  } finally {
+    globalThis.fetch=before;
+  }
+});
+
+test("Garmin identity network failures are sanitized", async () => {
+  const before=globalThis.fetch;
+  try {
+    globalThis.fetch=async () => { throw new Error("Do not leak internal network details"); };
+    await assert.rejects(garminAuthorized(GARMIN_USER_ID,"secret-token"), err =>
+      err instanceof PublicError && err.message==="Garmin identity lookup could not reach Garmin (network error)."
+    );
+  } finally { globalThis.fetch=before; }
 });
