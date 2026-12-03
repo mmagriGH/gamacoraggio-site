@@ -6,7 +6,7 @@ import {
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
   garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -112,4 +112,26 @@ test("Garmin identity network failures are sanitized", async () => {
       err instanceof PublicError && err.message==="Garmin identity lookup could not reach Garmin (network error)."
     );
   } finally { globalThis.fetch=before; }
+});
+
+test("Garmin push accepts Activity API summaryId without activityId", () => {
+  const now=Math.floor(Date.now()/1000);
+  const event={
+    userId:"4aacafe82427c251df9c9592d0c06768",
+    summaryId:"EXAMPLE_12345",
+    activityType:"RUNNING",
+    startTimeInSeconds:now-3600,
+    durationInSeconds:1800,
+    distanceInMeters:5000
+  };
+  const result=normalizedActivity(event);
+  assert.equal(result.eventId,"EXAMPLE_12345");
+  assert.equal(result.sport,"RUNNING");
+  assert.equal(result.duration,1800);
+  assert.equal(result.distance,5000);
+});
+test("Garmin push retains activityId as fallback and rejects missing IDs", () => {
+  const now=Math.floor(Date.now()/1000);
+  assert.equal(normalizedActivity({activityId:12345,startTimeInSeconds:now,durationInSeconds:900}).eventId,"12345");
+  assert.equal(normalizedActivity({startTimeInSeconds:now,durationInSeconds:900}),null);
 });
