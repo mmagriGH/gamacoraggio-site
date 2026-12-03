@@ -10,3 +10,5 @@ This branch is a preview only. Production main remains unchanged. Cloudflare may
 Counts: 17 games, 573 puzzles, 51 free starters, 522 paid puzzles, one rotating daily premium puzzle, 20 optional seasonal themes plus Classic, ten collections, 17 visual tutorials.
 
 Additional 2.0 features: Quiet Moments, favorites, journal, seven generated puzzle engines, three larger Arrowwords and four evergreen environments. The optional CloudKit implementation remains disabled pending signed two-device validation; do not advertise cloud sync until it is enabled and verified. All preview-only safeguards remain in place.
+
+Polish preview: named garden collectibles, seasonal garden palettes, shared guidance preferences, optional on-device rule paraphrasing, deterministic adaptive daily difficulty, interactive walkthroughs, Kakuro combinations and Sound Studio preference matching. These remain preview claims until app validation and release. No production deployment is authorized by this preview update.
