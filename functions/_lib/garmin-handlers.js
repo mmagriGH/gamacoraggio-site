@@ -84,8 +84,10 @@ function dateFromSeconds(n) {
   return Number.isFinite(d.getTime()) ? d.toISOString().slice(0,10) : null;
 }
 function integerInRange(value,min,max) { return Number.isInteger(value) && value>=min && value<=max ? value:null; }
-function normalizedActivity(activity) {
-  const eventId=String(activity.activityId ?? "").slice(0,100);
+// Garmin Activity API push summaries identify workouts by summaryId. Some
+// variants also carry activityId, so preserve it as a fallback.
+export function normalizedActivity(activity) {
+  const eventId=String(activity.summaryId ?? activity.activityId ?? "").slice(0,100);
   const stamp=Number(activity.startTimeInSeconds ?? activity.startTimeInSecondsUTC);
   if(!/^[a-zA-Z0-9_-]{1,100}$/.test(eventId)||!Number.isFinite(stamp)||stamp<946684800||stamp>currentSeconds()+86400) return null;
   const duration=safePositiveNumber(Number(activity.durationInSeconds),172800);
