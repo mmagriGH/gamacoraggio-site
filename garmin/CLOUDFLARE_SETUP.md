@@ -71,6 +71,47 @@ test application with its own callback rather than mixing preview OAuth state
 with production domain handlers. Never forward Garmin authorization codes through
 an open redirect or copy OAuth tokens from the browser manually.
 
+## STOP: Cloudflare Pages Preview real-time logs expose query-string secrets (verified December 2, 2026)
+
+A **fake** webhook token, `?key=LOGGING_TEST_NOT_A_SECRET`, was visible
+verbatim in `event.request.url` of Cloudflare Pages Preview real-time logs
+for `pages-worker--19927993-preview`. That request correctly returned
+HTTP 401. This proves the existing authentication guard rejects invalid
+requests, **but does not make token-in-URL delivery safe for live use**.
+
+**Blocked:** Do not configure the real `GARMIN_WEBHOOK_TOKEN` in a Garmin
+notification URL, or enable Activity / Health push, until this is fixed and
+verified. Nor is hiding application-level `console.log` calls sufficient:
+the URL appears in Cloudflare's **automatic invocation metadata**.
+
+Cloudflare Worker Script Settings documents
+`observability.logs.redact_query_string`, which can remove query strings
+from request URLs in logs and traces:
+https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/settings/methods/get/
+However, **do not assume this setting applies to a Pages-generated Preview
+Worker**. Verify support for the specific Pages-generated Worker and that
+the behavior persists after a redeployment. If Pages cannot enforce it,
+move the webhook to a dedicated Worker with supported log redaction and
+appropriate access controls; retain an unguessable authentication credential.
+
+Security validation before resuming:
+1. Configure and verify query-string redaction (including any additional
+   Cloudflare logs, traces, Logpush, APM/integrations, and error monitoring)
+   or move the push endpoint to a dedicated Worker with tested redaction.
+2. Repeat the POST using only a synthetic `key=LOGGING_TEST_NOT_A_SECRET`;
+   inspect the **raw** automatic request log and assert the fake token
+   is absent, and that the response remains HTTP 401.
+3. Redeploy and repeat; logging redaction must persist across deployments.
+4. Review OAuth callback logs as well, because `code` and `state` arrive
+   in URL query strings. Preserve minimum access/retention.
+5. Only after documented security review, configure a **fresh**, random
+   webhook secret directly in private settings and Garmin API Tools. Never
+   share it in issues, chat, screenshots or shell history.
+6. Test with owned Garmin data. Inspect D1 only using privacy-safe summaries.
+
+This is a **release-blocking security finding**, not an automated test
+failure. Existing unit tests (14/14) do not cover Cloudflare's logging layer.
+
 ## Stage B3 — verify first Garmin push before enabling data feeds
 
 The Garmin API Tools screenshot exposes individual HTTPS endpoint URLs and
