@@ -71,6 +71,43 @@ test application with its own callback rather than mixing preview OAuth state
 with production domain handlers. Never forward Garmin authorization codes through
 an open redirect or copy OAuth tokens from the browser manually.
 
+## Stage B3 — verify first Garmin push before enabling data feeds
+
+The Garmin API Tools screenshot exposes individual HTTPS endpoint URLs and
+`on hold` / `enabled` switches for Activity, Health and Common notifications.
+
+For the initial controlled Preview test, subscribe only to `ACTIVITY – Activities`.
+The push handler supports summary-list key `activities`. **Garmin may send
+`summaryId` with no `activityId`**; the normalizer now accepts either.
+Do not enable additional feeds while the handler is unverified.
+
+Required gate:
+1. Run `cd garmin && npm test` on this feature branch and confirm all tests pass.
+2. Deploy the latest Garmin backend commit to the same stable Pages Preview alias.
+3. Verify the Preview healthcheck and the existing OAuth connection.
+4. Check Cloudflare request logging, API credentials, and the privacy notice. The
+   current webhook authenticates a shared opaque `GARMIN_WEBHOOK_TOKEN`
+   carried in a URL query parameter. This parameter must be treated as a
+   secret; do not paste a real URL with it into tickets, logs, screenshots,
+   or chat. Mitigate URL logging before collecting real data and rotate
+   the token if it was exposed.
+5. Only then configure the Activity push URL in Garmin API Tools,
+   confirm **Preview** rather than production, enable **Activities** only,
+   save, and submit one owned/consented test workout via a Garmin sync.
+6. Observe D1 (without sharing user IDs or raw event data), the normalized
+   response from the authenticated iOS context endpoint, and 48-hour
+   activity minutes. A successful OAuth login alone does not validate push.
+7. Add `HEALTH – Dailies` and `HEALTH – Sleeps` after comparing current
+   Garmin v2.1 payload samples to our health normalizer and tests.
+8. Implement and validate `COMMON – Deregistrations` and
+   `COMMON – User Permissions Change` before deploying publicly:
+   revoke permissions / remove data on withdrawal, without waiting for a
+   user's app to open. Keep all other categories disabled unless needed.
+
+Garmin Starter is push-only and does not include historical backfill. Avoid
+Activity Details/Files until explicitly supported; the current handler does
+not parse them. Do not activate all endpoints at once.
+
 ## Stage C — production preparations, later
 
 Only after the preview test and a security review:
