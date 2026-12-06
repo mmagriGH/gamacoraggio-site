@@ -6,7 +6,7 @@ import {
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
   garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance,normalizedActivity} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity,deliverySummary} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -134,4 +134,17 @@ test("Garmin push retains activityId as fallback and rejects missing IDs", () =>
   const now=Math.floor(Date.now()/1000);
   assert.equal(normalizedActivity({activityId:12345,startTimeInSeconds:now,durationInSeconds:900}).eventId,"12345");
   assert.equal(normalizedActivity({startTimeInSeconds:now,durationInSeconds:900}),null);
+});
+
+test("delivery metadata distinguishes empty records from successful receipt",()=>{
+  assert.deepEqual(deliverySummary({total:0,latest:null},{total:0,latest:null}),
+    {activityRecordCount:0,healthRecordCount:0,lastActivityReceivedAt:null,lastHealthReceivedAt:null});
+  assert.deepEqual(deliverySummary({total:2,latest:1800000000},{total:1,latest:1799999999}),
+    {activityRecordCount:2,healthRecordCount:1,lastActivityReceivedAt:1800000000,lastHealthReceivedAt:1799999999});
+});
+test("Garmin duration normalization matches integer Swift wire fields and preserves missing values",()=>{
+  const event={summaryId:"example",startTimeInSeconds:Math.floor(Date.now()/1000)-60};
+  assert.equal(normalizedActivity({...event,durationInSeconds:123.6}).duration,124);
+  assert.equal(normalizedActivity({...event,durationInSeconds:null,distanceInMeters:null}).duration,null);
+  assert.equal(normalizedActivity({...event,durationInSeconds:null,distanceInMeters:null}).distance,null);
 });
