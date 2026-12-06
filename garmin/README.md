@@ -75,3 +75,6 @@ bindings, user consent, privacy disclosures, and Garmin event tests are verified
 ## Unit test command
 In the garmin/ directory: npm test
 Requires Node 22+. Uses fake test credentials and no Garmin network access.
+
+## Preview delivery diagnostics
+The authenticated context endpoint now optionally returns `delivery` with account-scoped distinct stored activity/health counts and most recent receipt timestamps (Unix seconds). These include records outside the seven-day activity display window. Zero means no stored rows for that stream, not missing consent or a confirmed webhook failure. No identifiers, tokens, raw payloads or logs are added. No migration is required. Deploy only to the existing preview branch; record a new authorized activity and refresh the app to verify actual delivery. Inspect Cloudflare push request status without exposing the query-string secret or request body. Never infer scope approval or production readiness from receipt counts.
