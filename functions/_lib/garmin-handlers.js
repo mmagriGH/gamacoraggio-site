@@ -84,14 +84,25 @@ function dateFromSeconds(n) {
   return Number.isFinite(d.getTime()) ? d.toISOString().slice(0,10) : null;
 }
 function integerInRange(value,min,max) { return Number.isInteger(value) && value>=min && value<=max ? value:null; }
+// Missing/null values must remain missing rather than Number(null) == 0.
+// Integer seconds are the wire contract with the iOS preview.
+function optionalNumber(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "") return Number(value);
+  return NaN;
+}
+function normalizedSeconds(value,max) {
+  const n=safePositiveNumber(optionalNumber(value),max);
+  return n===null ? null : Math.round(n);
+}
 // Garmin Activity API push summaries identify workouts by summaryId. Some
 // variants also carry activityId, so preserve it as a fallback.
 export function normalizedActivity(activity) {
   const eventId=String(activity.summaryId ?? activity.activityId ?? "").slice(0,100);
   const stamp=Number(activity.startTimeInSeconds ?? activity.startTimeInSecondsUTC);
   if(!/^[a-zA-Z0-9_-]{1,100}$/.test(eventId)||!Number.isFinite(stamp)||stamp<946684800||stamp>currentSeconds()+86400) return null;
-  const duration=safePositiveNumber(Number(activity.durationInSeconds),172800);
-  const distance=safePositiveNumber(Number(activity.distanceInMeters),1000000);
+  const duration=normalizedSeconds(activity.durationInSeconds,172800);
+  const distance=safePositiveNumber(optionalNumber(activity.distanceInMeters),1000000);
   const heart=integerInRange(Number(activity.averageHeartRateInBeatsPerMinute),25,250);
   const sport=String(activity.activityType ?? "unknown").replace(/[^a-zA-Z0-9 _-]/g,"").slice(0,40)||"unknown";
   return {eventId,stamp,duration,distance,heart,sport};
@@ -99,7 +110,7 @@ export function normalizedActivity(activity) {
 function normalizedHealth(event,kind) {
   const day=String(event.calendarDate??dateFromSeconds(Number(event.startTimeInSeconds))??"");
   if(!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
-  const sleep=kind==="sleeps" ? safePositiveNumber(Number(event.sleepTimeInSeconds??event.durationInSeconds),86400) : null;
+  const sleep=kind==="sleeps" ? normalizedSeconds(event.sleepTimeInSeconds??event.durationInSeconds,86400) : null;
   const resting=integerInRange(Number(event.restingHeartRateInBeatsPerMinute),25,250);
   if(sleep===null&&resting===null) return null;
   return {kind,day,sleep,resting};
@@ -145,17 +156,27 @@ export function trainingGuidance(activities,health) {
   const message=level==="high-volume"?"Consider a lighter strength session around recent endurance volume.":level==="moderate-volume"?"Check your schedule before adding demanding leg work.":level==="light-volume"?"Recent logged endurance volume is limited; confirm any missing sessions.":"No recent Garmin activities. Your manual training plan remains the source of truth.";
   return {minutesLast48Hours:minutes,activityCountLast48Hours:recent.length,volumeCategory:level,suggestion:message,isMedicalRecoveryScore:false};
 }
+// Counts describe stored distinct records, not webhook requests or consent scopes.
+export function deliverySummary(activity,health) {
+  const total=row=>Number.isSafeInteger(row?.total)&&row.total>=0?row.total:0;
+  const latest=row=>total(row)>0&&Number.isSafeInteger(row?.latest)&&row.latest>0?row.latest:null;
+  return {activityRecordCount:total(activity),healthRecordCount:total(health),
+    lastActivityReceivedAt:latest(activity),lastHealthReceivedAt:latest(health)};
+}
 export const contextData = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   if(!conn) return json({connected:false,activities:[],health:[],guidance:null});
   const from=currentSeconds()-7*86400;
-  const [activities,health]=await Promise.all([
+  const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
     env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 60").bind(conn.garmin_user_id,from).all(),
-    env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC LIMIT 14").bind(conn.garmin_user_id).all()
+    env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC LIMIT 14").bind(conn.garmin_user_id).all(),
+    env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id).first(),
+    env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id).first()
   ]);
   const rows=activities.results||[];
-  return json({connected:true,activities:rows,health:health.results||[],guidance:trainingGuidance(rows,health.results||[])});
+  return json({connected:true,activities:rows,health:health.results||[],guidance:trainingGuidance(rows,health.results||[]),
+    delivery:deliverySummary(activityDelivery,healthDelivery)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
