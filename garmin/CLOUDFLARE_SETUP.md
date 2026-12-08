@@ -114,6 +114,30 @@ failure. Existing unit tests (14/14) do not cover Cloudflare's logging layer.
 
 ## Stage B3 — verify first Garmin push before enabling data feeds
 
+### Integration experience batch: explicit push safety gate
+
+The push handler now additionally requires `GARMIN_PUSH_ENABLED=true` in the
+target environment. Leave this unset or false until infrastructure-level
+query-string redaction, authentication, and provider permission checks in the
+STOP section are verified. OAuth can remain available for controlled development
+without opening data ingestion. This gate is separate from GARMIN_INTEGRATION_ENABLED.
+
+The first authenticated push processing log reports only aggregate counts:
+accepted, unsupportedGroups, invalidEvents and unknownAccounts. A 401 indicates
+authentication failure; a 503 after successful authentication can indicate the
+delivery gate is closed; a 200 with zero accepted and nonzero diagnostic counts
+points to payload shape or account association. Do not paste raw logs or URLs.
+A 200 with accepted > 0 is not sufficient alone: confirm the authenticated
+context receipt counters and the app display. Do not assume a push was sent
+when no request is seen.
+
+The OAuth callback now attempts a credential-free custom app URL on success,
+with an Open EnduroStrength fallback link. Browser restrictions may block the
+automatic attempt. The new iOS branch independently verifies account state
+through its authenticated status/context endpoints; no success claim relies on
+the custom URL. Verify physical-device handoff and callback log redaction.
+
+
 The Garmin API Tools screenshot exposes individual HTTPS endpoint URLs and
 `on hold` / `enabled` switches for Activity, Health and Common notifications.
 
