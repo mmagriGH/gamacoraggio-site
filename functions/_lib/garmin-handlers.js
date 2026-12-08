@@ -117,6 +117,9 @@ function normalizedHealth(event,kind) {
 }
 export const push = context => run(context, async ({request,env}) => {
   await authenticateWebhook(request,env);
+  // Separate delivery gate: do not ingest until webhook authentication and
+  // infrastructure-level log redaction have been verified in this environment.
+  if(env.GARMIN_PUSH_ENABLED!=="true") throw new PublicError("Garmin push delivery is not enabled",503);
   const size=Number(request.headers.get("content-length")||0);
   if(size>262144) throw new PublicError("Payload too large",413);
   const body=await request.text();
