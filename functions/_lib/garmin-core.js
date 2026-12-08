@@ -38,9 +38,15 @@ export function json(data, status = 200) {
     }
   });
 }
-export function html(message, status = 200) {
-  const safe = message.replace(/[&<>\"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-  return new Response('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>EnduroStrength Garmin</title><main style="max-width:34rem;margin:12vh auto;padding:1.5rem;font:1.1rem system-ui"><h1>EnduroStrength</h1><p>'+safe+'</p><p>You may return to EnduroStrength.</p></main>', {status,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"}});
+// The fixed app link carries no OAuth code, state, token or identity.
+export const GARMIN_APP_RETURN = "com.gamacoraggio.endurostrength://garmin/return";
+export function html(message, status = 200, connected = false) {
+  const safe = message.replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  const nonce = randomSecret();
+  const script = connected && status === 200
+    ? '<script nonce="'+nonce+'">window.location.replace("'+GARMIN_APP_RETURN+'");</script>' : "";
+  const title = connected && status === 200 ? "Garmin connected" : "Garmin connection";
+  return new Response('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>'+title+' · EnduroStrength</title><style>body{font:1rem system-ui;margin:0;background:#f6f6f7;color:#18181b}main{max-width:28rem;margin:12vh auto;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0 0 2rem;color:#b84b00}h2{font-size:1.8rem;margin:.8rem 0}p{line-height:1.5;color:#52525b}a{display:block;margin-top:2rem;background:#b84b00;color:white;border-radius:14px;padding:1rem;text-decoration:none;font-weight:700}a:focus-visible{outline:3px solid currentColor;outline-offset:4px}.mark{font-size:2rem;color:#15803d}@media(prefers-color-scheme:dark){body{background:#101012;color:#fafafa}h1{color:#ff7900}p{color:#a1a1aa}a{background:#ff7900;color:#18181b}.mark{color:#30d158}}</style></head><body><main><h1>EnduroStrength</h1>'+(connected && status === 200?'<div class="mark" aria-hidden="true">✓</div>':'')+'<h2>'+title+'</h2><p>'+safe+'</p><a href="'+GARMIN_APP_RETURN+'">Open EnduroStrength</a></main>'+script+'</body></html>', {status,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 export function handleError(error) {
   return json({error:error instanceof PublicError ? error.message : "Service temporarily unavailable"}, error instanceof PublicError ? error.status : 503);
