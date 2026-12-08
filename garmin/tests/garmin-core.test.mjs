@@ -4,9 +4,9 @@ import {webcrypto} from "node:crypto";
 import {
   PublicError, randomSecret, sha256, pkceChallenge, seal, unseal,
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
-  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS
+  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance,normalizedActivity,deliverySummary} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity,deliverySummary,push} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -147,4 +147,35 @@ test("Garmin duration normalization matches integer Swift wire fields and preser
   assert.equal(normalizedActivity({...event,durationInSeconds:123.6}).duration,124);
   assert.equal(normalizedActivity({...event,durationInSeconds:null,distanceInMeters:null}).duration,null);
   assert.equal(normalizedActivity({...event,durationInSeconds:null,distanceInMeters:null}).distance,null);
+});
+
+test("successful callback returns only a fixed app link and keeps a manual fallback", async () => {
+  const response=html("Your account has been linked.",200,true);
+  const body=await response.text();
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  assert.equal(response.headers.get("referrer-policy"),"no-referrer");
+  assert.ok(body.includes('href="'+GARMIN_APP_RETURN+'"'));
+  assert.ok(body.includes('window.location.replace("'+GARMIN_APP_RETURN+'")'));
+  assert.match(response.headers.get("content-security-policy"),/script-src 'nonce-/);
+  assert.ok(!GARMIN_APP_RETURN.includes("?"));
+});
+test("failed callback escapes markup and does not attempt automatic return", async () => {
+  const response=html("<script>unsafe</script>",400);
+  const body=await response.text();
+  assert.equal(response.status,400);
+  assert.ok(body.includes("&lt;script&gt;"));
+  assert.ok(!body.includes("window.location.replace"));
+});
+test("push is disabled by default even when authorization is configured", async () => {
+  const request=new Request("https://gamacoraggio.com/test?key="+env.GARMIN_WEBHOOK_TOKEN,{method:"POST",body:"{}"});
+  const response=await push({request,env});
+  assert.equal(response.status,503);
+});
+test("authenticated push distinguishes unsupported, malformed and unassociated events", async () => {
+  const db={prepare(){return {bind(){return {first:async()=>null}}}}};
+  const body={unknown:[],activities:[null,{userId:"x"},{userId:"fixture_account"}]};
+  const request=new Request("https://gamacoraggio.com/test?key="+env.GARMIN_WEBHOOK_TOKEN,{method:"POST",body:JSON.stringify(body)});
+  const response=await push({request,env:{...env,GARMIN_DB:db,GARMIN_PUSH_ENABLED:"true"}});
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{accepted:0,unsupportedGroups:1,invalidEvents:2,unknownAccounts:1});
 });
