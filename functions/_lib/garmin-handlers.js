@@ -201,10 +201,18 @@ export const contextData = context => run(context, async ({request,env}) => {
   if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json)) return empty(true,state);
   const access=displayScopes(before,env);
   if(!access.activityAllowed&&!access.healthAllowed) return empty(true,state);
-  const from=currentSeconds()-7*86400;
+  // Extended history is independently gated until display/retention review.
+  // It exposes only already stored, authorized summaries; never backfills.
+  const extended=env.GARMIN_EXTENDED_HISTORY_REVIEWED==="true";
+  const now=currentSeconds();
+  const from=now-(extended?30:7)*86400;
+  const dayFrom=new Date((now-30*86400)*1000).toISOString().slice(0,10);
+  const dayTo=new Date((now+86400)*1000).toISOString().slice(0,10);
   const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
-    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 60").bind(conn.garmin_user_id,from).all():null,
-    access.healthAllowed?env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC LIMIT 14").bind(conn.garmin_user_id).all():null,
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=? ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,extended?200:60).all():null,
+    access.healthAllowed?(extended
+      ?env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN ('dailies','sleeps') ORDER BY observed_date DESC,event_kind LIMIT 64").bind(conn.garmin_user_id,dayFrom,dayTo).all()
+      :env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC,event_kind LIMIT 14").bind(conn.garmin_user_id).all()):null,
     access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id).first():null,
     access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id).first():null
   ]);
