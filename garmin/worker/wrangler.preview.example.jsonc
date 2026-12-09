@@ -2,7 +2,7 @@
   // Copy to wrangler.preview.local.jsonc and replace the placeholder DB ID.
   // Separate from the root Pages project; never use a production binding here.
   "name": "endurostrength-garmin-ingestion-preview",
-  "main": "index.mjs",
+  "main": "transport.mjs",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   "preview_urls": false,
@@ -15,7 +15,10 @@
     "GARMIN_PUSH_ENABLED": "false",
     "GARMIN_SECURITY_REVIEWED": "false",
     "GARMIN_PAYLOAD_REVIEWED": "false",
-    "GARMIN_AUTH_MODE": "unconfirmed"
+    "GARMIN_AUTH_MODE": "unconfirmed",
+    "GARMIN_INGRESS_REVIEWED": "false",
+    "GARMIN_COMPLIANCE_REVIEWED": "false",
+    "GARMIN_PROCESSOR_REVIEWED": "false"
   },
   "d1_databases": [{
     "binding": "GARMIN_DB",
