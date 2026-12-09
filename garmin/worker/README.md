@@ -1,5 +1,7 @@
 # Secure Garmin ingestion — preview only
 
+**Latest update:** read [Reliable delivery preview](RELIABLE_DELIVERY.md) first. The current deployment template uses a queued transport and additional locked gates. The earlier synchronous setup below is historical; regenerate the ignored local config from the latest template after tests pass. Do not activate live ingestion.
+
 This Worker is separate from the existing Pages OAuth and context API. It uses the same schema, without migrating or deleting the preview database. Do not merge either draft PR or enable live data delivery yet.
 
 ## 1. Test locally (Node 22.13 or newer)
