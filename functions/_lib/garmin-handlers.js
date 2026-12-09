@@ -39,8 +39,9 @@ export const callback = context => run(context, async ({request,env}) => {
   if(!/^[A-Za-z0-9_-]{43}$/.test(state)) throw new PublicError("Invalid authorization state",400);
   const flow=await env.GARMIN_DB.prepare("SELECT * FROM garmin_oauth_flows WHERE state=?").bind(state).first();
   if(!flow||flow.expires_at<currentSeconds()||flow.consumed_at) throw new PublicError("This Garmin sign-in session expired. Please start again.",400);
+  const consumedAt=currentSeconds();
   const consumed=await env.GARMIN_DB.prepare("UPDATE garmin_oauth_flows SET consumed_at=? WHERE state=? AND consumed_at IS NULL AND expires_at>=?")
-    .bind(currentSeconds(),state,currentSeconds()).run();
+    .bind(consumedAt,state,consumedAt).run();
   if(consumed.meta.changes!==1) throw new PublicError("This sign-in session was already used.",400);
   if(args.has("error")) return html("Garmin authorization was declined. No data was imported.");
   const code=args.get("code");
@@ -56,13 +57,14 @@ export const callback = context => run(context, async ({request,env}) => {
     throw new PublicError("Disconnect the previous Garmin account before linking a different one",409);
   }
   const now=currentSeconds();
-  await env.GARMIN_DB.prepare(
-    "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) "+
-    "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=MAX(garmin_connections.updated_at+1,excluded.updated_at)"
+  const saved=await env.GARMIN_DB.prepare(
+    "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?) "+
+    "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=MAX(garmin_connections.updated_at+1,excluded.updated_at) WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id AND garmin_connections.updated_at<=?"
   ).bind(flow.device_hash,identity.userId,
     await seal(env,token.access_token),await seal(env,token.refresh_token),
     now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
-    JSON.stringify(normalizedPermissions(permissions)),now,now).run();
+    JSON.stringify(normalizedPermissions(permissions)),now,now,state,flow.device_hash,consumedAt,now,flow.expires_at-600).run();
+  if(saved.meta?.changes!==1) throw new PublicError("Garmin consent or connection changed during sign-in; start again",409);
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
@@ -74,14 +76,30 @@ export const disconnect = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   if(!conn) return json({connected:false});
-  const access=await validAccessToken(env,conn);
-  await garminAuthorized(GARMIN_REVOKE,access,"DELETE");
-  // Garmin registration is user/app scoped. Erase every installation's link and
-  // associated imported records when consent is withdrawn from any device.
+  const id=conn.garmin_user_id;
+  // User withdrawal first: suppress imports and erase local records even if
+  // the upstream revocation fails. Keep encrypted credentials solely so that
+  // revocation can be retried, not so that importing can resume.
   await env.GARMIN_DB.batch([
-    env.GARMIN_DB.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(conn.garmin_user_id),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id)
+    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id),
+    env.GARMIN_DB.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)
+  ]);
+  const current=await connected(env,hash);
+  if(!current) return json({connected:false,deletedData:true});
+  if(current.garmin_user_id!==id) throw new PublicError("Connection changed; check Garmin permissions again",409);
+  try {
+    const access=await validAccessToken(env,current);
+    await garminAuthorized(GARMIN_REVOKE,access,"DELETE");
+  } catch {
+    throw new PublicError("Imported data was deleted and local import stopped. Garmin revocation was not confirmed; remove EnduroStrength in Garmin Connected Apps or retry disconnect.",502);
+  }
+  await env.GARMIN_DB.batch([
+    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)
   ]);
   return json({connected:false,deletedData:true});
 });
