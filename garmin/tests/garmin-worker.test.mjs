@@ -286,3 +286,21 @@ test("callback cannot revive an authorization flow invalidated while upstream is
   assert.equal(result.status,409);
   assert.equal(f.count("garmin_connections"),0);
 });
+
+test("queued deregistration across a newer installation boundary quarantines all grants without deleting credentials",async t=>{
+  const f=fixture(t),now=Math.floor(Date.now()/1000);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  f.sql.prepare("INSERT INTO garmin_connections SELECT ?,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,? FROM garmin_connections").run("newer_fixture",now);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run("fixture_state","newer_fixture","fake",now+600);
+  await ingest(f.env.GARMIN_DB,validate({deregistrations:[{userId:id}]}),scopes,now-1);
+  assert.equal(f.count("garmin_connections"),2);
+  assert.equal(f.count("garmin_activities"),0);
+  assert.equal(f.count("garmin_oauth_flows"),0);
+  assert.ok(f.sql.prepare("SELECT permissions_json FROM garmin_connections").all().every(x=>x.permissions_json==="[]"));
+  assert.equal((await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes,now)).ignored,1);
+});
+test("unambiguous queued deregistration deletes all older installations",async t=>{
+  const f=fixture(t),now=Math.floor(Date.now()/1000);
+  await ingest(f.env.GARMIN_DB,validate({deregistrations:[{userId:id}]}),scopes,now);
+  assert.equal(f.count("garmin_connections"),0);
+});
