@@ -171,13 +171,12 @@ test("push is disabled by default even when authorization is configured", async 
   const response=await push({request,env});
   assert.equal(response.status,503);
 });
-test("authenticated push distinguishes unsupported, malformed and unassociated events", async () => {
-  const db={prepare(){return {bind(){return {first:async()=>null}}}}};
-  const body={unknown:[],activities:[null,{userId:"x"},{userId:"fixture_account"}]};
-  const request=new Request("https://gamacoraggio.com/test?key="+env.GARMIN_WEBHOOK_TOKEN,{method:"POST",body:JSON.stringify(body)});
+test("legacy Pages push refuses even enabled authenticated requests without reading or writing", async () => {
+  const db={prepare(){throw Error("Unexpected database access");}};
+  const request=new Request("https://gamacoraggio.com/test?key="+env.GARMIN_WEBHOOK_TOKEN,{method:"POST",body:JSON.stringify({activities:[{userId:"fixture_account"}]})});
   const response=await push({request,env:{...env,GARMIN_DB:db,GARMIN_PUSH_ENABLED:"true"}});
-  assert.equal(response.status,200);
-  assert.deepEqual(await response.json(),{accepted:0,unsupportedGroups:1,invalidEvents:2,unknownAccounts:1});
+  assert.equal(response.status,503);
+  assert.equal(request.bodyUsed,false);
 });
 
 test("Pages delivery status is fail-closed without a verified service binding",async()=>{
