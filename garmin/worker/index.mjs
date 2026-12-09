@@ -134,10 +134,16 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
         removeUnlessGranted("garmin_activities").bind(id,id,id,permissions.activities),
         removeUnlessGranted("garmin_health").bind(id,id,id,permissions.dailies)]);
     } else {
-      const mutation=kind==="deregistrations"
-        ? db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)
-        : db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id);
-      await db.batch([invalidate,mutation,
+      // A deregistration already queued before a newer connection boundary
+      // cannot safely establish that the newer credentials were deregistered.
+      // Keep the account locked with no grants or data instead of deleting its
+      // credentials. A fresh explicit authorization is required to recover.
+      // Decide atomically across all installations; never partially delete.
+      const clear=db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id);
+      const mutations=kind!=="deregistrations"?[clear]:receivedAt===null
+        ? [db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)]
+        : [db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=? AND NOT EXISTS (SELECT 1 FROM garmin_connections c WHERE c.garmin_user_id=? AND c.updated_at>=?)").bind(id,id,receivedAt),clear];
+      await db.batch([invalidate,...mutations,
         db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
         db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
     }
