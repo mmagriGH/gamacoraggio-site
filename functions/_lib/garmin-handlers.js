@@ -169,6 +169,18 @@ export function deliverySummary(activity,health) {
   return {activityRecordCount:total(activity),healthRecordCount:total(health),
     lastActivityReceivedAt:latest(activity),lastHealthReceivedAt:latest(health)};
 }
+// A service binding is optional. Do not infer delivery from OAuth or count
+// records as proof that ingestion is currently enabled.
+export async function ingestionState(env) {
+  if(!env.GARMIN_INGESTION) return "not_configured";
+  try {
+    const response=await env.GARMIN_INGESTION.fetch("https://ingestion.internal/healthcheck");
+    if(!response.ok) return "unavailable";
+    const data=await response.json();
+    return data.service==="garmin-ingestion" && ["ready","disabled","not_configured"].includes(data.state)
+      ? data.state : "unavailable";
+  } catch {return "unavailable";}
+}
 export const contextData = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
@@ -182,7 +194,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   ]);
   const rows=activities.results||[];
   return json({connected:true,activities:rows,health:health.results||[],guidance:trainingGuidance(rows,health.results||[]),
-    delivery:deliverySummary(activityDelivery,healthDelivery)});
+    delivery:deliverySummary(activityDelivery,healthDelivery),ingestionState:await ingestionState(env)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
