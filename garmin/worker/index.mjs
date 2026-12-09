@@ -87,7 +87,7 @@ export function validate(payload) {
     for(const event of events) {
       if(!object(event)||!validID(event.userId)||"callbackURL" in event||"callbackUrl" in event) throw new PublicError("Invalid push event",422);
       if(kind==="deregistrations"||kind==="userPermissionsChange") {
-        controls.push({kind,id:event.userId}); continue;
+        controls.push({kind,id:event.userId,remaining:kind==="userPermissionsChange"&&Array.isArray(event.permissions)?normalizedPermissions(event.permissions):[]}); continue;
       }
       if(kind==="activities") {
         const id=event.summaryId??event.activityId;
@@ -104,22 +104,43 @@ export function validate(payload) {
   return {controls,data};
 }
 
-export async function ingest(db,events,permissions,receivedAt=null) {
+export async function ingest(db,events,permissions,receivedAt=null,granular=false) {
   // Queued deliveries carry an authenticated receipt timestamp in seconds.
   // A same-second consent change is ambiguous: deny rather than restore data.
   if(receivedAt!==null&&(!Number.isSafeInteger(receivedAt)||receivedAt<=0||receivedAt>currentSeconds())) throw new Error("Invalid delivery receipt");
   let accepted=0, ignored=0, consentEvents=0;
   const blocked=new Set();
-  // A permission-change notice is not a trusted grant. Fail closed by clearing
-  // stored grants and imported records; reauthorization must verify them again.
-  for(const {kind,id} of events.controls) {
+  // A notice can remove an existing verified grant but never add one.
+  // The intersection path is separately gated until provider semantics are
+  // approved. Missing/malformed notices clear all grants.
+  for(const {kind,id,remaining} of events.controls) {
     blocked.add(id);
-    const mutation=kind==="deregistrations"
-      ? db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)
-      : db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id);
-    await db.batch([mutation,
-      db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
-      db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
+    const invalidate=db.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id);
+    if(kind==="userPermissionsChange"&&granular&&remaining.length>0) {
+      // Intersect inside the atomic write, not a read/modify/write snapshot.
+      // Malformed existing permission values cannot become valid grants.
+      const intersection=`UPDATE garmin_connections SET permissions_json=(WITH grants AS (
+        SELECT value,type FROM json_each(CASE WHEN json_valid(permissions_json) THEN
+          CASE WHEN json_type(permissions_json)='array' THEN permissions_json
+            WHEN json_type(permissions_json,'$.permissions')='array' THEN json_extract(permissions_json,'$.permissions')
+            ELSE '[]' END ELSE '[]' END)
+        ) SELECT CASE WHEN (SELECT COUNT(*) FROM grants)>100 OR EXISTS
+          (SELECT 1 FROM grants WHERE type<>'text' OR length(value)<1 OR length(value)>80 OR value GLOB '*[^A-Z0-9_]*')
+          THEN '[]' ELSE (SELECT json_group_array(value) FROM
+            (SELECT DISTINCT value FROM grants WHERE value IN (SELECT value FROM json_each(?)) ORDER BY value))
+          END), updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?`;
+      const removeUnlessGranted=table=>db.prepare("DELETE FROM "+table+" WHERE garmin_user_id=? AND (NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR EXISTS (SELECT 1 FROM garmin_connections c WHERE c.garmin_user_id=? AND NOT EXISTS (SELECT 1 FROM json_each(c.permissions_json) WHERE value=?)))");
+      await db.batch([invalidate,db.prepare(intersection).bind(JSON.stringify(remaining),id),
+        removeUnlessGranted("garmin_activities").bind(id,id,id,permissions.activities),
+        removeUnlessGranted("garmin_health").bind(id,id,id,permissions.dailies)]);
+    } else {
+      const mutation=kind==="deregistrations"
+        ? db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)
+        : db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id);
+      await db.batch([invalidate,mutation,
+        db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
+        db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
+    }
     consentEvents++;
   }
   for(const {kind,id,item} of events.data) {
