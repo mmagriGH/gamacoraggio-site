@@ -12,6 +12,13 @@ const run = async (context, handler, asHtml = false) => {
     return handleError(error);
   }
 };
+// Normalize legacy stored permission envelopes and current array values.
+// Invalid or missing values must never imply a grant.
+export function normalizedPermissions(value) {
+  const list=Array.isArray(value)?value:value?.permissions;
+  if(!Array.isArray(list)||list.length>100||!list.every(x=>typeof x==="string"&&/^[A-Z0-9_]{1,80}$/.test(x))) return [];
+  return [...new Set(list)].sort();
+}
 export const start = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   await deleteExpiredFlows(env);
@@ -55,13 +62,13 @@ export const callback = context => run(context, async ({request,env}) => {
   ).bind(flow.device_hash,identity.userId,
     await seal(env,token.access_token),await seal(env,token.refresh_token),
     now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
-    JSON.stringify(permissions).slice(0,5000),now,now).run();
+    JSON.stringify(normalizedPermissions(permissions)),now,now).run();
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
-  return json({connected:!!conn,permissions:conn?JSON.parse(conn.permissions_json):[],lastUpdated:conn?.updated_at||null});
+  return json({connected:!!conn,permissions:conn?normalizedPermissions(JSON.parse(conn.permissions_json)):[],lastUpdated:conn?.updated_at||null});
 });
 export const disconnect = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
@@ -193,7 +200,7 @@ export const contextData = context => run(context, async ({request,env}) => {
     env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id).first()
   ]);
   const rows=activities.results||[];
-  return json({connected:true,activities:rows,health:health.results||[],guidance:trainingGuidance(rows,health.results||[]),
+  return json({connected:true,activities:rows,health:health.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),ingestionState:await ingestionState(env)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
