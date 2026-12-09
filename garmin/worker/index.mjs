@@ -90,6 +90,13 @@ export function validate(payload) {
       if(kind==="deregistrations"||kind==="userPermissionsChange") {
         controls.push({kind,id:event.userId}); continue;
       }
+      if(kind==="activities") {
+        const id=event.summaryId??event.activityId;
+        const stamp=event.startTimeInSeconds??event.startTimeInSecondsUTC;
+        if(!((typeof id==="string"&&/^[a-zA-Z0-9_-]{1,100}$/.test(id))||
+             (typeof id==="number"&&Number.isSafeInteger(id)&&id>0))||
+           !Number.isSafeInteger(stamp)) throw new PublicError("Invalid activity identity",422);
+      }
       const item=kind==="activities"?normalizedActivity(event):health(event,kind);
       if(!item) throw new PublicError("Invalid summary",422);
       data.push({kind,id:event.userId,item});
