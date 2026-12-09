@@ -1,0 +1,57 @@
+// Disabled production preparation only. No public route until approved.
+// Copy privately, replace placeholder DB ID; never reuse preview resources.
+{
+  "name": "endurostrength-garmin-ingestion-production",
+  "main": "transport.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+    "logs": {
+      "enabled": false,
+      "invocation_logs": false,
+      "persist": false
+    },
+    "traces": {
+      "enabled": false,
+      "persist": false
+    }
+  },
+  "vars": {
+    "GARMIN_PUSH_ENABLED": "false",
+    "GARMIN_SECURITY_REVIEWED": "false",
+    "GARMIN_PAYLOAD_REVIEWED": "false",
+    "GARMIN_AUTH_MODE": "unconfirmed",
+    "GARMIN_INGRESS_REVIEWED": "false",
+    "GARMIN_COMPLIANCE_REVIEWED": "false",
+    "GARMIN_PROCESSOR_REVIEWED": "false",
+    "GARMIN_GRANULAR_CONSENT_ENABLED": "false",
+    "GARMIN_EXTENDED_HISTORY_REVIEWED": "false"
+  },
+  "d1_databases": [
+    {
+      "binding": "GARMIN_DB",
+      "database_name": "endurostrength-garmin-production",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "GARMIN_DELIVERY_QUEUE",
+        "queue": "endurostrength-production-delivery"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "endurostrength-production-delivery",
+        "max_batch_size": 1,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "endurostrength-production-delivery-failed"
+      }
+    ]
+  }
+}
