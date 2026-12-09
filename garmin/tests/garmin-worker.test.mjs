@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {webcrypto} from "node:crypto";
+import {validAccessToken,seal,unseal} from "../../functions/_lib/garmin-core.js";
 import worker,{readiness,hasPermission,ingest,validate} from "../worker/index.mjs";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
@@ -156,4 +157,54 @@ test("atomic write guard denies consent change after permission snapshot",async 
   };
   assert.equal((await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes,now-1)).ignored,1);
   assert.equal(f.count("garmin_activities"),0);
+});
+
+async function refreshFixture(t) {
+  const f=fixture(t);
+  const env={...f.env,GARMIN_ENCRYPTION_KEY_B64:Buffer.alloc(32,9).toString("base64url"),GARMIN_CLIENT_ID:"fixture_client",GARMIN_CLIENT_SECRET:"fixture_secret"};
+  f.sql.prepare("UPDATE garmin_connections SET access_ciphertext=?,refresh_ciphertext=?,access_expires_at=1").run(await seal(env,"old_access"),await seal(env,"old_refresh"));
+  const row=()=>f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash='fixture_device'").get();
+  return {...f,env,row};
+}
+test("atomic refresh claim blocks simultaneous refresh from either installation",async t=>{
+  const f=await refreshFixture(t);
+  f.sql.prepare("INSERT INTO garmin_connections SELECT ?,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at FROM garmin_connections").run("other_fixture");
+  const other=f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash='other_fixture'").get();
+  const snapshot=f.row();
+  let entered,release,calls=0;
+  const started=new Promise(r=>entered=r), pending=new Promise(r=>release=r);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;release();});
+  globalThis.fetch=async()=>{calls++;entered();await pending;return new Response(JSON.stringify({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600}));};
+  const first=validAccessToken(f.env,snapshot);
+  await started;
+  await assert.rejects(validAccessToken(f.env,snapshot),e=>e.status===409);
+  await assert.rejects(validAccessToken(f.env,other),e=>e.status===409);
+  release();
+  assert.equal(await first,"new_access");
+  assert.equal(calls,1);
+  assert.equal(await unseal(f.env,f.row().refresh_ciphertext),"new_refresh");
+});
+test("ambiguous refresh failure stays locked rather than reusing a rotated token",async t=>{
+  const f=await refreshFixture(t);
+  let calls=0;
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  globalThis.fetch=async()=>{calls++;throw Error("fixture network interruption");};
+  await assert.rejects(validAccessToken(f.env,f.row()));
+  assert.equal(f.row().access_expires_at,-1);
+  await assert.rejects(validAccessToken(f.env,f.row()),e=>e.status===409);
+  assert.equal(calls,1);
+});
+test("late refresh result cannot replace a reauthorized installation",async t=>{
+  const f=await refreshFixture(t);
+  const newer=await seal(f.env,"replacement_refresh");
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  globalThis.fetch=async()=>{
+    f.sql.prepare("UPDATE garmin_connections SET access_expires_at=2000000000,refresh_ciphertext=?,updated_at=updated_at+1").run(newer);
+    return new Response(JSON.stringify({access_token:"stale_access",refresh_token:"stale_refresh",expires_in:3600}));
+  };
+  await assert.rejects(validAccessToken(f.env,f.row()),e=>e.status===409);
+  assert.equal(await unseal(f.env,f.row().refresh_ciphertext),"replacement_refresh");
 });
