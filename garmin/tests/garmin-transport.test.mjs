@@ -109,3 +109,27 @@ test("consumer refuses legacy, expired and future-dated envelopes without databa
   await transport.queue({messages},env);
   assert.equal(ack,0);assert.equal(retry,3);
 });
+
+test("slow upload cannot move receipt across a connection boundary",async()=>{
+  const originalNow=Date.now;
+  const initial=1796850000000;
+  let clock=initial, controller, sent;
+  Date.now=()=>clock;
+  try {
+    const stream=new ReadableStream({start(c){controller=c;}});
+    const req=new Request("https://fixture.invalid/endurostrength/api/garmin/push",{
+      method:"POST",duplex:"half",
+      headers:{"Content-Type":"application/json","CF-Connecting-IP":source,"fixture-client-id":client},
+      body:stream
+    });
+    Object.defineProperty(req,"cf",{value:{}});
+    const response=transport.fetch(req,{...env,GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}});
+    clock+=10000;
+    controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+    controller.close();
+    assert.equal((await response).status,200);
+    const envelope=JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed));
+    assert.equal(envelope.receivedAt,initial/1000);
+    assert.deepEqual(envelope.payload,body);
+  } finally {Date.now=originalNow;}
+});
