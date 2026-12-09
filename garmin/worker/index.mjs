@@ -2,6 +2,8 @@
 import { PublicError, json, sha256, currentSeconds } from "../../functions/_lib/garmin-core.js";
 import { normalizedActivity, normalizedPermissions } from "../../functions/_lib/garmin-handlers.js";
 
+import {normalizeHRVMeasurement} from "./hrv-normalized.mjs";
+
 const MAX_EVENTS=100;
 const GROUPS=new Set(["activities","dailies","sleeps","deregistrations","userPermissionsChange"]);
 const validID=id=>typeof id==="string" && /^[A-Za-z0-9_-]{8,128}$/.test(id);
@@ -141,7 +143,15 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
     // instead of letting a retry overwrite a more recently received record.
     const newer=receivedAt===null?"":" WHERE excluded.received_at > ";
     let statement;
-    if(kind==="activities") {
+    if(kind==="normalizedHRV") {
+      // Internal normalized adapter only. validate() never accepts this group
+      // from a notification. Use the same health permission and receipt fence.
+      const hrv=normalizeHRVMeasurement(item);
+      if(!hrv||receivedAt===null||permissions[kind]!==permissions.dailies) {ignored++;continue;}
+      statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,hrv_milliseconds,received_at) SELECT ?,'hrv',?,?,?"+guard+
+        "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET hrv_milliseconds=excluded.hrv_milliseconds,received_at=excluded.received_at WHERE excluded.received_at > garmin_health.received_at")
+        .bind(id,hrv.day,hrv.milliseconds,now,...guardArgs);
+    } else if(kind==="activities") {
       statement=db.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at) SELECT ?,?,?,?,?,?,?,?"+guard+
         "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at"+(newer?newer+"garmin_activities.received_at":""))
         .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,...guardArgs);
