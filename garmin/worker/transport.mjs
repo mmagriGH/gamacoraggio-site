@@ -1,0 +1,129 @@
+// Generic, configurable delivery transport. No vendor network ranges, credentials,
+// restricted specifications, or real notification examples belong in this file.
+import {PublicError,json,handleError,seal,unseal} from "../../functions/_lib/garmin-core.js";
+import {authenticate,readiness,validate,ingest} from "./index.mjs";
+
+function ipv4(value) {
+  if(typeof value!=="string") return null;
+  const parts=value.split(".");
+  if(parts.length!==4||parts.some(x=>! /^(0|[1-9][0-9]{0,2})$/.test(x)||Number(x)>255)) return null;
+  return parts.reduce((a,x)=>(a*256+Number(x))>>>0,0);
+}
+export function parseNetworks(value) {
+  if(typeof value!=="string"||!value.trim()) return null;
+  const entries=value.split(",").map(x=>x.trim());
+  if(entries.length>64) return null;
+  const result=[];
+  for(const entry of entries) {
+    const [address,bits,...extra]=entry.split("/");
+    const ip=ipv4(address);
+    if(extra.length||ip===null||! /^(?:[1-9]|[12][0-9]|3[0-2])$/.test(bits||"")) return null;
+    const mask=(0xffffffff<<(32-Number(bits)))>>>0;
+    if(((ip&mask)>>>0)!==ip) return null;
+    result.push({ip,mask});
+  }
+  return result;
+}
+export function matchesNetworks(address,networks) {
+  const ip=ipv4(address);
+  return ip!==null&&Array.isArray(networks)&&networks.some(n=>((ip&n.mask)>>>0)===n.ip);
+}
+function sourceSettings(env) {
+  const networks=parseNetworks(env.GARMIN_SOURCE_NETWORKS);
+  const header=env.GARMIN_SOURCE_CLIENT_HEADER;
+  const client=env.GARMIN_SOURCE_CLIENT_ID;
+  // Prevent use of headers reserved for routing, identity or authentication.
+  if(!networks||typeof header!=="string"||! /^(?:[a-z0-9]+-)+[a-z0-9]+$/.test(header)||
+    /^(?:cf-|x-forwarded-|x-real-|sec-)/.test(header)||header==="content-type"||
+    typeof client!=="string"||! /^[A-Za-z0-9_-]{8,128}$/.test(client)) return null;
+  return {networks,header,client};
+}
+export async function verifySource(request,env) {
+  if(env.GARMIN_AUTH_MODE==="bearer") return authenticate(request,env);
+  const settings=sourceSettings(env);
+  // Only trust this platform-provided address on direct public ingress.
+  // Verify platform routing, same-zone subrequests and alternate entrypoints
+  // independently before setting the ingress review gate.
+  if(env.GARMIN_AUTH_MODE!=="source_network"||!settings||
+    !request.cf||request.cf.worker||
+    !matchesNetworks(request.headers.get("CF-Connecting-IP"),settings.networks)||
+    request.headers.get(settings.header)!==settings.client) throw new PublicError("Unauthorized",401);
+}
+function permissions(env) {
+  const activity=env.GARMIN_ACTIVITY_PERMISSION,health=env.GARMIN_HEALTH_PERMISSION;
+  if(!/^[A-Z0-9_]{1,80}$/.test(activity||"")||! /^(?:[A-Z0-9_]{1,80})$/.test(health||"")||activity===health) return null;
+  return {activities:activity,dailies:health,sleeps:health};
+}
+export function transportState(env) {
+  if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
+  const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
+    env.GARMIN_AUTH_MODE==="source_network"&&!!sourceSettings(env);
+  if(!auth||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
+    env.GARMIN_INGRESS_REVIEWED!=="true"||env.GARMIN_COMPLIANCE_REVIEWED!=="true"||
+    env.GARMIN_PROCESSOR_REVIEWED!=="true"||!permissions(env)||!env.GARMIN_DB||
+    !env.GARMIN_DELIVERY_QUEUE||typeof env.GARMIN_QUEUE_KEY_B64!=="string") return "not_configured";
+  return "ready";
+}
+const queueCrypto=env=>({GARMIN_ENCRYPTION_KEY_B64:env.GARMIN_QUEUE_KEY_B64});
+// Conservative initial budget leaves space for encryption/base64 and queue
+// metadata. Do not enable large-record subscriptions until tested separately.
+const MAX_BODY=80*1024;
+async function readBounded(request) {
+  if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type")||"")) throw new PublicError("JSON required",415);
+  const len=request.headers.get("content-length");
+  if(len!==null&&(!/^\d+$/.test(len)||Number(len)>MAX_BODY)) throw new PublicError("Payload too large",413);
+  const reader=request.body?.getReader();
+  if(!reader) throw new PublicError("Missing body",400);
+  const decoder=new TextDecoder("utf-8",{fatal:true});
+  let bytes=0,body="";
+  try {
+    while(true) {
+      const {done,value}=await reader.read();
+      if(done) break;
+      bytes+=value.byteLength;
+      if(bytes>MAX_BODY) {await reader.cancel();throw new PublicError("Payload too large",413);}
+      body+=decoder.decode(value,{stream:true});
+    }
+    body+=decoder.decode();
+    return body;
+  } finally {reader.releaseLock();}
+}
+export default {
+  async fetch(request,env) {
+    try {
+      const url=new URL(request.url);
+      if(url.search||url.hash) throw new PublicError("Unauthorized",401);
+      if(url.pathname==="/healthcheck"&&request.method==="GET") return json({service:"garmin-ingestion",state:transportState(env)});
+      if(url.pathname!=="/endurostrength/api/garmin/push") throw new PublicError("Not found",404);
+      if(request.method!=="POST") throw new PublicError("Method not allowed",405);
+      await verifySource(request,env);
+      if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
+      const body=await readBounded(request);
+      let parsed;
+      try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
+      if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)||!Object.keys(parsed).length||
+        Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
+      // Do not normalize records or write user data before acknowledgement.
+      // Encrypt the message independently of OAuth keys and await durable receipt.
+      const sealed=await seal(queueCrypto(env),body);
+      await env.GARMIN_DELIVERY_QUEUE.send({version:1,sealed});
+      return json({received:true});
+    } catch(e) {return handleError(e);}
+  },
+  async queue(batch,env) {
+    for(const message of batch.messages) {
+      try {
+        if(transportState(env)!=="ready") {message.retry();continue;}
+        if(message.body?.version!==1||typeof message.body.sealed!=="string") throw Error("Invalid message");
+        const body=await unseal(queueCrypto(env),message.body.sealed);
+        const events=validate(JSON.parse(body));
+        await ingest(env.GARMIN_DB,events,permissions(env));
+        message.ack();
+      } catch {
+        // Queue retry/DLQ policy handles failures. Never log bodies or errors
+        // carrying external data. Review retention and deletion before live use.
+        message.retry();
+      }
+    }
+  }
+};
