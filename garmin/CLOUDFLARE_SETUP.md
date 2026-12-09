@@ -2,6 +2,10 @@
 
 **Safe first stage: PREVIEW only. Do not merge the GitHub draft PR or turn on Garmin API push delivery yet.**
 
+## December 8 update — isolated ingestion Worker
+
+**The latest Pages push route is retired (HTTP 410).** Follow [worker/README.md](worker/README.md) for the new disabled Worker deployment and security/payload gates. Older instructions below are historical context; do not enable the retired Pages route or configure URL credentials. Keep the Pages ingestion flag unset/false, including immutable old previews. Existing OAuth and D1 bindings stay in place.
+
 ## Current Cloudflare Pages project
 
 The existing website GitHub repository is `mmagriGH/gamacoraggio-site`, production branch is `main`, and the site is `https://gamacoraggio.com`. It is a framework-free static site without a build command. GitHub feature branch: `feature/endurostrength-2-garmin-backend` (draft PR #7).
