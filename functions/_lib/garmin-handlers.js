@@ -143,44 +143,10 @@ function normalizedHealth(event,kind) {
   if(sleep===null&&resting===null) return null;
   return {kind,day,sleep,resting};
 }
+// Legacy Pages endpoint must never become an alternate ingestion path.
 export const push = context => run(context, async ({request,env}) => {
   await authenticateWebhook(request,env);
-  // Separate delivery gate: do not ingest until webhook authentication and
-  // infrastructure-level log redaction have been verified in this environment.
-  if(env.GARMIN_PUSH_ENABLED!=="true") throw new PublicError("Garmin push delivery is not enabled",503);
-  const size=Number(request.headers.get("content-length")||0);
-  if(size>262144) throw new PublicError("Payload too large",413);
-  const body=await request.text();
-  if(body.length>262144) throw new PublicError("Payload too large",413);
-  let payload; try {payload=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
-  if(!payload||Array.isArray(payload)||typeof payload!=="object") throw new PublicError("Invalid payload",400);
-  // Push-only; do not follow callbackURLs or untrusted third-party URLs.
-  let accepted=0, unsupportedGroups=0, invalidEvents=0, unknownAccounts=0;
-  for(const [kind,events] of Object.entries(payload)) {
-    if(!["activities","dailies","sleeps"].includes(kind)||!Array.isArray(events)) { unsupportedGroups++; continue; }
-    if(events.length>100) throw new PublicError("Too many events",413);
-    for(const event of events) {
-      if(!event||typeof event!=="object"||Array.isArray(event)) { invalidEvents++; continue; }
-      const userId=String(event.userId??"");
-      if(!/^[a-zA-Z0-9_-]{8,128}$/.test(userId)) { invalidEvents++; continue; }
-      const registered=await env.GARMIN_DB.prepare("SELECT 1 FROM garmin_connections WHERE garmin_user_id=? LIMIT 1").bind(userId).first();
-      if(!registered) { unknownAccounts++; continue; }
-      const now=currentSeconds();
-      if(kind==="activities") {
-        const a=normalizedActivity(event); if(!a) { invalidEvents++; continue; }
-        await env.GARMIN_DB.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at")
-          .bind(userId,a.eventId,a.stamp,a.duration,a.sport,a.distance,a.heart,now).run(); accepted++;
-      } else {
-        const h=normalizedHealth(event,kind); if(!h) { invalidEvents++; continue; }
-        await env.GARMIN_DB.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,resting_hr,received_at) VALUES (?,?,?,?,?,?) ON CONFLICT (garmin_user_id,event_kind,observed_date) DO UPDATE SET sleep_seconds=excluded.sleep_seconds,resting_hr=excluded.resting_hr,received_at=excluded.received_at")
-          .bind(userId,h.kind,h.day,h.sleep,h.resting,now).run(); accepted++;
-      }
-    }
-  }
-  // Aggregate counts only: never log payloads, identifiers, headers or URLs.
-  // This does not redact Cloudflare automatic request metadata.
-  console.info(JSON.stringify({event:"garmin_push_processed",accepted,unsupportedGroups,invalidEvents,unknownAccounts}));
-  return json({accepted,unsupportedGroups,invalidEvents,unknownAccounts});
+  throw new PublicError("Use the dedicated ingestion service",503);
 });
 export function trainingGuidance(activities,health) {
   const cutoff=currentSeconds()-48*3600;
