@@ -133,3 +133,23 @@ test("slow upload cannot move receipt across a connection boundary",async()=>{
     assert.deepEqual(envelope.payload,body);
   } finally {Date.now=originalNow;}
 });
+
+test("network-only mode is explicit, independently gated and never a header-mode fallback",async()=>{
+  let sent=0;
+  const candidate={...env,GARMIN_AUTH_MODE:"source_network_only",
+    GARMIN_SOURCE_CLIENT_HEADER:undefined,GARMIN_SOURCE_CLIENT_ID:undefined,
+    GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
+  assert.equal(transportState(candidate),"not_configured");
+  assert.equal((await transport.fetch(request(),candidate)).status,401);
+  const reviewed={...candidate,GARMIN_NETWORK_ONLY_REVIEWED:"true"};
+  assert.equal(transportState(reviewed),"ready");
+  const req=request();
+  req.headers.delete("fixture-client-id");
+  assert.equal((await transport.fetch(req,reviewed)).status,200);
+  assert.equal(sent,1);
+  assert.equal((await transport.fetch(request({headers:{"CF-Connecting-IP":"203.0.113.4"}}),reviewed)).status,401);
+  assert.equal((await transport.fetch(request({headers:{"CF-Worker":"fixture.invalid"}}),reviewed)).status,401);
+  assert.equal((await transport.fetch(request({cf:null}),reviewed)).status,401);
+  assert.equal((await transport.fetch(request(),{...reviewed,GARMIN_AUTH_MODE:"source_network"})).status,401);
+  assert.equal(sent,1);
+});
