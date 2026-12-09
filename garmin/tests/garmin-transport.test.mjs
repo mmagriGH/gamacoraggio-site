@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {webcrypto} from "node:crypto";
 import transport,{parseNetworks,matchesNetworks,transportState} from "../worker/transport.mjs";
 import {normalizedPermissions} from "../../functions/_lib/garmin-handlers.js";
-import {unseal} from "../../functions/_lib/garmin-core.js";
+import {unseal,seal} from "../../functions/_lib/garmin-core.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
 const source="192.0.2.10", client="fixture_client", key=Buffer.alloc(32,42).toString("base64url");
@@ -60,9 +60,12 @@ test("acknowledges only after encrypted queue receipt, with no synchronous DB wr
   const response=transport.fetch(request(),e).then(r=>{completed=true;return r;});
   await entered;
   assert.equal(completed,false);
-  assert.equal(sent.version,1);
+  assert.equal(sent.version,2);
   assert.equal(JSON.stringify(sent).includes("fixture_user"),false);
-  assert.deepEqual(JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed)),body);
+  const envelope=JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed));
+  assert.deepEqual(envelope.payload,body);
+  assert.ok(Number.isSafeInteger(envelope.receivedAt));
+  assert.ok(Math.abs(envelope.receivedAt-Math.floor(Date.now()/1000))<=2);
   finish();
   assert.equal((await response).status,200);
 });
@@ -91,4 +94,18 @@ test("permission normalization handles legacy response envelopes and refuses inv
   assert.deepEqual(normalizedPermissions(["FIXTURE_ACTIVITY",true]),[]);
   assert.deepEqual(normalizedPermissions({permissions:"FIXTURE_ACTIVITY"}),[]);
   assert.deepEqual(normalizedPermissions(null),[]);
+});
+
+test("consumer refuses legacy, expired and future-dated envelopes without database writes",async()=>{
+  const now=Math.floor(Date.now()/1000);
+  let ack=0,retry=0;
+  const make=(version,sealed)=>({body:{version,sealed},ack(){ack++;},retry(){retry++;}});
+  const cryptoEnv={GARMIN_ENCRYPTION_KEY_B64:key};
+  const messages=[
+    make(1,await seal(cryptoEnv,JSON.stringify(body))),
+    make(2,await seal(cryptoEnv,JSON.stringify({receivedAt:now-86401,payload:body}))),
+    make(2,await seal(cryptoEnv,JSON.stringify({receivedAt:now+120,payload:body})))
+  ];
+  await transport.queue({messages},env);
+  assert.equal(ack,0);assert.equal(retry,3);
 });
