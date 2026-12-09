@@ -30,6 +30,11 @@ export function matchesNetworks(address,networks) {
 }
 function sourceSettings(env) {
   const networks=parseNetworks(env.GARMIN_SOURCE_NETWORKS);
+  // Explicit network-only candidate; never silently downgrade header mode.
+  if(env.GARMIN_AUTH_MODE==="source_network_only") {
+    if(!networks||env.GARMIN_NETWORK_ONLY_REVIEWED!=="true") return null;
+    return {networks,header:null,client:null};
+  }
   const header=env.GARMIN_SOURCE_CLIENT_HEADER;
   const client=env.GARMIN_SOURCE_CLIENT_ID;
   // Prevent use of headers reserved for routing, identity or authentication.
@@ -44,10 +49,10 @@ export async function verifySource(request,env) {
   // Only trust this platform-provided address on direct public ingress.
   // Verify platform routing, same-zone subrequests and alternate entrypoints
   // independently before setting the ingress review gate.
-  if(env.GARMIN_AUTH_MODE!=="source_network"||!settings||
+  if(!["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)||!settings||
     !request.cf||request.cf.worker||request.headers.has("CF-Worker")||
     !matchesNetworks(request.headers.get("CF-Connecting-IP"),settings.networks)||
-    request.headers.get(settings.header)!==settings.client) throw new PublicError("Unauthorized",401);
+    (settings.header!==null&&request.headers.get(settings.header)!==settings.client)) throw new PublicError("Unauthorized",401);
 }
 function permissions(env) {
   const activity=env.GARMIN_ACTIVITY_PERMISSION,health=env.GARMIN_HEALTH_PERMISSION;
@@ -57,7 +62,7 @@ function permissions(env) {
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
   const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
-    env.GARMIN_AUTH_MODE==="source_network"&&!!sourceSettings(env);
+    ["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)&&!!sourceSettings(env);
   if(!auth||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
     env.GARMIN_INGRESS_REVIEWED!=="true"||env.GARMIN_COMPLIANCE_REVIEWED!=="true"||
     env.GARMIN_PROCESSOR_REVIEWED!=="true"||!permissions(env)||!env.GARMIN_DB||
