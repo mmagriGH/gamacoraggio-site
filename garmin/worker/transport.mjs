@@ -1,6 +1,6 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
-import {PublicError,json,handleError,seal,unseal} from "../../functions/_lib/garmin-core.js";
+import {PublicError,json,handleError,seal,unseal,currentSeconds} from "../../functions/_lib/garmin-core.js";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
 function ipv4(value) {
@@ -106,8 +106,8 @@ export default {
         Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
       // Do not normalize records or write user data before acknowledgement.
       // Encrypt the message independently of OAuth keys and await durable receipt.
-      const sealed=await seal(queueCrypto(env),body);
-      await env.GARMIN_DELIVERY_QUEUE.send({version:1,sealed});
+      const sealed=await seal(queueCrypto(env),JSON.stringify({receivedAt:currentSeconds(),payload:parsed}));
+      await env.GARMIN_DELIVERY_QUEUE.send({version:2,sealed});
       return json({received:true});
     } catch(e) {return handleError(e);}
   },
@@ -115,10 +115,14 @@ export default {
     for(const message of batch.messages) {
       try {
         if(transportState(env)!=="ready") {message.retry();continue;}
-        if(message.body?.version!==1||typeof message.body.sealed!=="string") throw Error("Invalid message");
-        const body=await unseal(queueCrypto(env),message.body.sealed);
-        const events=validate(JSON.parse(body));
-        await ingest(env.GARMIN_DB,events,permissions(env));
+        if(message.body?.version!==2||typeof message.body.sealed!=="string") throw Error("Invalid message");
+        const body=JSON.parse(await unseal(queueCrypto(env),message.body.sealed));
+        const now=currentSeconds();
+        // Do not automatically replay old or unversioned envelopes. Expired
+        // control events also require operator review, not silent acknowledgement.
+        if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
+        const events=validate(body.payload);
+        await ingest(env.GARMIN_DB,events,permissions(env),body.receivedAt);
         message.ack();
       } catch {
         // Queue retry/DLQ policy handles failures. Never log bodies or errors
