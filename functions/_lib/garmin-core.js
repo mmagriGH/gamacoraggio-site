@@ -57,7 +57,11 @@ export function requireReady(env) {
     if (!env[key]) throw new PublicError("Garmin integration is not configured",503);
   }
 }
-function bytesToB64(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,""); }
+function bytesToB64(bytes) {
+  let value="";
+  for(let i=0;i<bytes.length;i+=8192) value+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(value).replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"");
+}
 function b64ToBytes(input) {
   const standard=input.replace(/-/g,"+").replace(/_/g,"/");
   return Uint8Array.from(atob(standard+"=".repeat((4-standard.length%4)%4)),c=>c.charCodeAt(0));
