@@ -355,3 +355,28 @@ test("HRV context and receipt metadata remain hidden unless independently review
   f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
   assert.equal((await read(reviewed)).health.length,0);
 });
+
+test("late disconnect response preserves newly authorized account and records",async t=>{
+  const f=await authorizedFixture(t);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  globalThis.fetch=async()=>{
+    f.sql.prepare("UPDATE garmin_connections SET permissions_json=?,updated_at=updated_at+1").run(grant);
+    await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+    return new Response(null,{status:204});
+  };
+  const result=await disconnect({request:f.request,env:f.env});
+  assert.equal(result.status,409);
+  assert.equal(f.count("garmin_connections"),1);
+  assert.equal(f.count("garmin_activities"),1);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,grant);
+});
+test("successful disconnect removes unchanged account after upstream revocation",async t=>{
+  const f=await authorizedFixture(t);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  globalThis.fetch=async()=>new Response(null,{status:204});
+  const result=await disconnect({request:f.request,env:f.env});
+  assert.equal(result.status,200);
+  assert.equal(f.count("garmin_connections"),0);
+});
