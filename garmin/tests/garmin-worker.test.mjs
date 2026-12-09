@@ -41,32 +41,32 @@ function fixture(t) {
   };
   return {sql,env:{...envBase,GARMIN_DB:db},count:table=>Number(sql.prepare("SELECT COUNT(*) AS n FROM "+table).get().n)};
 }
-function send(env,body,{authorization="Bearer "+token,query="",method="POST",type="application/json"}={}) {
-  return worker.fetch(new Request("https://fixture.invalid/endurostrength/api/garmin/push"+query,{
-    method,headers:{"Authorization":authorization,"Content-Type":type},
-    ...(method==="POST"?{body:typeof body==="string"?body:JSON.stringify(body)}:{})
-  }),env);
+// Exercise normalization and persistence directly with synthetic fixtures.
+// The shared module is no longer an HTTP ingestion endpoint.
+async function send(env,body) {
+  try {
+    const events=validate(body);
+    return Response.json(await ingest(env.GARMIN_DB,events,scopes));
+  } catch(e) {
+    return Response.json({error:"Fixture rejected"},{status:e.status||500});
+  }
 }
-test("disabled and unreviewed worker never writes",async t=>{
+test("legacy worker rejects all requests even when all original gates are enabled",async t=>{
+  const f=fixture(t);
+  const request=new Request("https://fixture.invalid/endurostrength/api/garmin/push",{
+    method:"POST",headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},
+    body:JSON.stringify({activities:[activity]})});
+  assert.equal((await worker.fetch(request,f.env)).status,503);
+  assert.equal(request.bodyUsed,false);
+  assert.equal(f.count("garmin_activities"),0);
+  assert.equal((await worker.fetch(new Request("https://fixture.invalid/healthcheck"),f.env)).status,503);
+});
+test("shared readiness rejects missing configuration",async t=>{
   const f=fixture(t);
   for(const override of [{GARMIN_PUSH_ENABLED:"false"},{GARMIN_SECURITY_REVIEWED:"false"},
       {GARMIN_PAYLOAD_REVIEWED:"false"},{GARMIN_AUTH_MODE:"unconfirmed"},{GARMIN_ACTIVITY_PERMISSION:""}]) {
     assert.notEqual(readiness({...f.env,...override}),"ready");
-    assert.equal((await send({...f.env,...override},{activities:[activity]})).status,503);
   }
-  assert.equal(f.count("garmin_activities"),0);
-});
-test("rejects query credentials and wrong header",async t=>{
-  const f=fixture(t);
-  assert.equal((await send(f.env,{}, {query:"?key=LOGGING_TEST_NOT_A_SECRET"})).status,401);
-  assert.equal((await send(f.env,{}, {authorization:"Bearer "+"b".repeat(64)})).status,401);
-  assert.equal((await send(f.env,{}, {authorization:""})).status,401);
-  assert.equal(f.count("garmin_activities"),0);
-});
-test("healthcheck is non-sensitive and reports actual gate",async t=>{
-  const f=fixture(t);
-  const response=await worker.fetch(new Request("https://fixture.invalid/healthcheck"),{...f.env,GARMIN_PUSH_ENABLED:"false"});
-  assert.deepEqual(await response.json(),{service:"garmin-ingestion",state:"disabled"});
 });
 test("activity upserts are idempotent and account-scoped",async t=>{
   const f=fixture(t);
@@ -120,10 +120,7 @@ test("malformed or unsupported envelopes fail before writes",async t=>{
     {sleeps:[{userId:id,calendarDate:"2026-02-30",durationInSeconds:1}]}]) {
     assert.equal((await send(f.env,body)).status,422);
   }
-  assert.equal((await send(f.env,"bad json")).status,400);
-  assert.equal((await send(f.env," ".repeat(262145))).status,413);
   assert.equal((await send(f.env,{activities:Array(101).fill(activity)})).status,413);
-  assert.equal((await send(f.env,{}, {type:"text/plain"})).status,415);
   assert.equal(f.count("garmin_activities"),0);
 });
 
