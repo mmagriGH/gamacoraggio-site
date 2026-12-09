@@ -1,8 +1,8 @@
 // Standalone, opt-in ingestion boundary. No OAuth secrets or upstream URL fetches.
-import { PublicError, json, handleError, sha256, currentSeconds } from "../../functions/_lib/garmin-core.js";
+import { PublicError, json, sha256, currentSeconds } from "../../functions/_lib/garmin-core.js";
 import { normalizedActivity, normalizedPermissions } from "../../functions/_lib/garmin-handlers.js";
 
-const MAX_BYTES=262144, MAX_EVENTS=100;
+const MAX_EVENTS=100;
 const GROUPS=new Set(["activities","dailies","sleeps","deregistrations","userPermissionsChange"]);
 const validID=id=>typeof id==="string" && /^[A-Za-z0-9_-]{8,128}$/.test(id);
 const object=value=>value!==null && typeof value==="object" && !Array.isArray(value);
@@ -36,30 +36,6 @@ export function hasPermission(serialized,permission) {
   try {
     return normalizedPermissions(JSON.parse(serialized)).includes(permission);
   } catch { return false; }
-}
-
-async function boundedJSON(request) {
-  if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type")||"")) throw new PublicError("JSON required",415);
-  const length=request.headers.get("content-length");
-  if(length!==null && (!/^\d+$/.test(length)||Number(length)>MAX_BYTES)) throw new PublicError("Payload too large",413);
-  const reader=request.body?.getReader();
-  if(!reader) throw new PublicError("Missing body",400);
-  const decoder=new TextDecoder("utf-8",{fatal:true});
-  let total=0, body="";
-  try {
-    while(true) {
-      const {done,value}=await reader.read();
-      if(done) break;
-      total+=value.byteLength;
-      if(total>MAX_BYTES) { await reader.cancel(); throw new PublicError("Payload too large",413); }
-      body+=decoder.decode(value,{stream:true});
-    }
-    body+=decoder.decode();
-    return JSON.parse(body);
-  } catch(e) {
-    if(e instanceof PublicError) throw e;
-    throw new PublicError("Malformed JSON",400);
-  } finally { reader.releaseLock(); }
 }
 
 function health(event,kind) {
@@ -180,20 +156,10 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
   return {accepted,ignored,consentEvents};
 }
 
+// This module is shared by the queued transport. It is never an ingress
+// service. An accidental deployment must not accept or process any payload.
 export default {
-  async fetch(request,env) {
-    try {
-      const url=new URL(request.url);
-      if(url.search||url.hash) return json({error:"Unauthorized"},401);
-      if(url.pathname==="/healthcheck"&&request.method==="GET") return json({service:"garmin-ingestion",state:readiness(env)});
-      if(url.pathname!=="/endurostrength/api/garmin/push") return json({error:"Not found"},404);
-      if(request.method!=="POST") return json({error:"Method not allowed"},405);
-      await authenticate(request,env);
-      if(readiness(env)!=="ready") throw new PublicError("Garmin ingestion is disabled",503);
-      const events=validate(await boundedJSON(request));
-      const counts=await ingest(env.GARMIN_DB,events,configuredPermissions(env));
-      // No raw request data, URLs, payloads or identifiers in application logs.
-      return json(counts);
-    } catch(e) { return handleError(e); }
+  async fetch() {
+    return json({error:"Use the dedicated queued ingestion service"},503);
   }
 };
