@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {webcrypto} from "node:crypto";
-import {validAccessToken,seal,unseal} from "../../functions/_lib/garmin-core.js";
+import {validAccessToken,seal,unseal,deviceHash} from "../../functions/_lib/garmin-core.js";
 import worker,{readiness,hasPermission,ingest,validate} from "../worker/index.mjs";
+import {displayScopes,contextData,disconnect,callback} from "../../functions/_lib/garmin-handlers.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
 const token="synthetic_"+"a".repeat(48);
@@ -28,7 +29,7 @@ function fixture(t) {
         const execute=()=>sql.prepare(query).run(...args);
         return {
           execute, run:async()=>({meta:{changes:Number(execute().changes)}}),
-          all:async()=>({results:sql.prepare(query).all(...args)})
+          all:async()=>({results:sql.prepare(query).all(...args)}), first:async()=>sql.prepare(query).get(...args)??null
         };
       }};
     },
@@ -207,4 +208,81 @@ test("late refresh result cannot replace a reauthorized installation",async t=>{
   };
   await assert.rejects(validAccessToken(f.env,f.row()),e=>e.status===409);
   assert.equal(await unseal(f.env,f.row().refresh_ciphertext),"replacement_refresh");
+});
+
+test("granular withdrawal removes only revoked categories and never adds a grant",async t=>{
+  const f=fixture(t);
+  const data=validate({activities:[activity],sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:25200}]});
+  await ingest(f.env.GARMIN_DB,data,scopes);
+  const control=validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_ACTIVITY","FIXTURE_NEW_SCOPE"]}]});
+  await ingest(f.env.GARMIN_DB,control,scopes,null,true);
+  assert.equal(f.count("garmin_activities"),1);
+  assert.equal(f.count("garmin_health"),0);
+  assert.deepEqual(JSON.parse(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json),["FIXTURE_ACTIVITY"]);
+  await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_HEALTH","FIXTURE_ACTIVITY"]}]}),scopes,null,true);
+  assert.deepEqual(JSON.parse(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json),["FIXTURE_ACTIVITY"]);
+});
+test("granular withdrawal is conservative for malformed notices and invalidates outstanding sign-in",async t=>{
+  const f=fixture(t);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run("fixture_state","fixture_device","fake",2000000000);
+  await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_ACTIVITY",true]}]}),scopes,null,true);
+  assert.equal(f.count("garmin_oauth_flows"),0);
+  assert.equal(f.count("garmin_activities"),0);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+});
+test("display scope requires explicit matching grants across installations",()=>{
+  const one={permissions_json:grant};
+  const both={GARMIN_ACTIVITY_PERMISSION:"FIXTURE_ACTIVITY",GARMIN_HEALTH_PERMISSION:"FIXTURE_HEALTH"};
+  assert.deepEqual(displayScopes([one],{}),{activityAllowed:false,healthAllowed:false});
+  assert.deepEqual(displayScopes([one,{permissions_json:'["FIXTURE_ACTIVITY"]'}],both),{activityAllowed:true,healthAllowed:false});
+  assert.deepEqual(displayScopes([one,{permissions_json:"bad"}],both),{activityAllowed:false,healthAllowed:false});
+});
+async function authorizedFixture(t) {
+  const f=await refreshFixture(t);
+  const request=new Request("https://fixture.invalid/context",{headers:{Authorization:"Bearer "+token}});
+  const hash=await deviceHash(request);
+  f.sql.prepare("UPDATE garmin_connections SET device_hash=?,access_expires_at=?").run(hash,Math.floor(Date.now()/1000)+3600);
+  const env={...f.env,GARMIN_INTEGRATION_ENABLED:"true",GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}};
+  return {...f,env,request,hash};
+}
+test("context suppresses disabled delivery and separates authorized categories",async t=>{
+  const f=await authorizedFixture(t);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity],sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:25200}]}),scopes);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
+  const body=await (await contextData({request:f.request,env:f.env})).json();
+  assert.equal(body.activities.length,1);assert.equal(body.health.length,0);
+  assert.deepEqual(body.access,{activityAllowed:true,healthAllowed:false});
+  assert.equal(body.guidance,null);
+  const off=await (await contextData({request:f.request,env:{...f.env,GARMIN_INGESTION:undefined}})).json();
+  assert.equal(off.activities.length,0);assert.equal(off.delivery,null);
+});
+test("failed upstream disconnection still deletes local data and removes grants",async t=>{
+  const f=await authorizedFixture(t);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity],sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:25200}]}),scopes);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  globalThis.fetch=async()=>new Response("fixture failure",{status:503});
+  const result=await disconnect({request:f.request,env:f.env});
+  assert.equal(result.status,502);
+  assert.equal(f.count("garmin_activities"),0);assert.equal(f.count("garmin_health"),0);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+});
+test("callback cannot revive an authorization flow invalidated while upstream is pending",async t=>{
+  const f=await authorizedFixture(t);
+  const state="S".repeat(43),now=Math.floor(Date.now()/1000);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"fixture_verifier"),now+600);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  let count=0;
+  globalThis.fetch=async()=>{
+    count++;
+    if(count===1)return new Response(JSON.stringify({access_token:"new_access",refresh_token:"new_refresh"}));
+    if(count===2)return new Response(JSON.stringify({userId:id}));
+    await ingest(f.env.GARMIN_DB,validate({deregistrations:[{userId:id}]}),scopes);
+    return new Response(JSON.stringify({permissions:["FIXTURE_ACTIVITY"]}));
+  };
+  const result=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
+  assert.equal(result.status,409);
+  assert.equal(f.count("garmin_connections"),0);
 });
