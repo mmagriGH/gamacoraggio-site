@@ -8,3 +8,6 @@
 node_modules/
 .DS_Store
 *.log
+
+# Local Worker deployment config; no secrets in version control.
+garmin/worker/wrangler.preview.local.jsonc
