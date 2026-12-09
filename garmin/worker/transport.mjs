@@ -96,6 +96,8 @@ export default {
       if(url.pathname==="/healthcheck"&&request.method==="GET") return json({service:"garmin-ingestion",state:transportState(env)});
       if(url.pathname!=="/endurostrength/api/garmin/push") throw new PublicError("Not found",404);
       if(request.method!=="POST") throw new PublicError("Method not allowed",405);
+      // Fence against consent changes during authentication or a slow upload.
+      const receivedAt=currentSeconds();
       await verifySource(request,env);
       if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
       let body;
@@ -106,7 +108,7 @@ export default {
         Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
       // Do not normalize records or write user data before acknowledgement.
       // Encrypt the message independently of OAuth keys and await durable receipt.
-      const envelope=JSON.stringify({receivedAt:currentSeconds(),payload:parsed});
+      const envelope=JSON.stringify({receivedAt,payload:parsed});
       if(new TextEncoder().encode(envelope).byteLength>MAX_BODY+128) throw new PublicError("Payload too large",413);
       const sealed=await seal(queueCrypto(env),envelope);
       await env.GARMIN_DELIVERY_QUEUE.send({version:2,sealed});
