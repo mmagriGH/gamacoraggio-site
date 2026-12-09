@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {webcrypto} from "node:crypto";
-import worker,{readiness,hasPermission} from "../worker/index.mjs";
+import worker,{readiness,hasPermission,ingest,validate} from "../worker/index.mjs";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
 const token="synthetic_"+"a".repeat(48);
@@ -122,5 +122,38 @@ test("malformed or unsupported envelopes fail before writes",async t=>{
   assert.equal((await send(f.env," ".repeat(262145))).status,413);
   assert.equal((await send(f.env,{activities:Array(101).fill(activity)})).status,413);
   assert.equal((await send(f.env,{}, {type:"text/plain"})).status,415);
+  assert.equal(f.count("garmin_activities"),0);
+});
+
+const scopes={activities:"FIXTURE_ACTIVITY",dailies:"FIXTURE_HEALTH",sleeps:"FIXTURE_HEALTH"};
+test("queued delivery from before reauthorization cannot restore data",async t=>{
+  const f=fixture(t);
+  const now=Math.floor(Date.now()/1000);
+  f.sql.prepare("UPDATE garmin_connections SET updated_at=?").run(now-10);
+  const events=validate({activities:[activity]});
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now-11)).ignored,1);
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now-10)).ignored,1);
+  assert.equal(f.count("garmin_activities"),0);
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now-9)).accepted,1);
+});
+test("late queue processing cannot overwrite newer-received activity or wellness",async t=>{
+  const f=fixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const recent=validate({activities:[activity],sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:25200}]});
+  const older=validate({activities:[{...activity,distanceInMeters:1}],sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:60}]});
+  assert.equal((await ingest(f.env.GARMIN_DB,recent,scopes,now-1)).accepted,2);
+  for(const stamp of [now-2,now-1]) assert.equal((await ingest(f.env.GARMIN_DB,older,scopes,stamp)).ignored,2);
+  assert.equal(f.sql.prepare("SELECT distance_meters FROM garmin_activities").get().distance_meters,5000);
+  assert.equal(f.sql.prepare("SELECT sleep_seconds FROM garmin_health").get().sleep_seconds,25200);
+});
+test("atomic write guard denies consent change after permission snapshot",async t=>{
+  const f=fixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const original=f.env.GARMIN_DB.prepare.bind(f.env.GARMIN_DB);
+  f.env.GARMIN_DB.prepare=query=>{
+    if(query.startsWith("INSERT INTO garmin_activities")) f.sql.prepare("UPDATE garmin_connections SET updated_at=?").run(now);
+    return original(query);
+  };
+  assert.equal((await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes,now-1)).ignored,1);
   assert.equal(f.count("garmin_activities"),0);
 });
