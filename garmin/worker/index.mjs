@@ -104,7 +104,10 @@ export function validate(payload) {
   return {controls,data};
 }
 
-export async function ingest(db,events,permissions) {
+export async function ingest(db,events,permissions,receivedAt=null) {
+  // Queued deliveries carry an authenticated receipt timestamp in seconds.
+  // A same-second consent change is ambiguous: deny rather than restore data.
+  if(receivedAt!==null&&(!Number.isSafeInteger(receivedAt)||receivedAt<=0||receivedAt>currentSeconds())) throw new Error("Invalid delivery receipt");
   let accepted=0, ignored=0, consentEvents=0;
   const blocked=new Set();
   // A permission-change notice is not a trusted grant. Fail closed by clearing
@@ -113,7 +116,7 @@ export async function ingest(db,events,permissions) {
     blocked.add(id);
     const mutation=kind==="deregistrations"
       ? db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)
-      : db.prepare("UPDATE garmin_connections SET permissions_json='[]' WHERE garmin_user_id=?").bind(id);
+      : db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id);
     await db.batch([mutation,
       db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
       db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
@@ -121,24 +124,28 @@ export async function ingest(db,events,permissions) {
   }
   for(const {kind,id,item} of events.data) {
     if(blocked.has(id)) {ignored++;continue;}
-    const rows=(await db.prepare("SELECT permissions_json FROM garmin_connections WHERE garmin_user_id=?").bind(id).all()).results||[];
+    const rows=(await db.prepare("SELECT permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=?").bind(id).all()).results||[];
     // If installations disagree, deny the event until permissions are refreshed.
-    if(!rows.length||!rows.every(row=>hasPermission(row.permissions_json,permissions[kind]))) {ignored++;continue;}
+    if(!rows.length||!rows.every(row=>hasPermission(row.permissions_json,permissions[kind])&&(receivedAt===null||row.updated_at<receivedAt))) {ignored++;continue;}
     // Check the permission snapshots again inside the write, so a concurrent
     // revoke or change cannot leave newly imported records behind.
     const grant=rows[0].permissions_json;
     if(!rows.every(row=>row.permissions_json===grant)) {ignored++;continue;}
-    const guard=" WHERE EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND permissions_json=?) AND NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND permissions_json<>?) ";
-    const now=currentSeconds();
+    const guard=" WHERE EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND permissions_json=?) AND NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND (permissions_json<>?"+(receivedAt===null?"":" OR updated_at>=?")+")) ";
+    const guardArgs=[id,grant,id,grant,...(receivedAt===null?[]:[receivedAt])];
+    const now=receivedAt??currentSeconds();
+    // Receipt order is not provider event order. Reject older or tied receipts
+    // instead of letting a retry overwrite a more recently received record.
+    const newer=receivedAt===null?"":" WHERE excluded.received_at > ";
     let statement;
     if(kind==="activities") {
       statement=db.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at) SELECT ?,?,?,?,?,?,?,?"+guard+
-        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at")
-        .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,id,grant,id,grant);
+        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at"+(newer?newer+"garmin_activities.received_at":""))
+        .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,...guardArgs);
     } else {
       statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,resting_hr,received_at) SELECT ?,?,?,?,?,?"+guard+
-        "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET sleep_seconds=excluded.sleep_seconds,resting_hr=excluded.resting_hr,received_at=excluded.received_at")
-        .bind(id,kind,item.day,item.sleep,item.resting,now,id,grant,id,grant);
+        "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET sleep_seconds=excluded.sleep_seconds,resting_hr=excluded.resting_hr,received_at=excluded.received_at"+(newer?newer+"garmin_health.received_at":""))
+        .bind(id,kind,item.day,item.sleep,item.resting,now,...guardArgs);
     }
     const result=await statement.run();
     if(result.meta?.changes===1) accepted++;else ignored++;
