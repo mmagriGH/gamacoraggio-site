@@ -54,18 +54,26 @@ function health(event,kind) {
 
 // Validate whole envelope before database writes. Reject unknown group shapes,
 // and never follow notification callback URLs. Consent events are handled first.
-export function validate(payload) {
+export function validate(payload,hrvMapping=null) {
   if(!object(payload)||!Object.keys(payload).length) throw new PublicError("Invalid payload",400);
   let total=0;
   const controls=[], data=[];
   for(const [kind,events] of Object.entries(payload)) {
-    if(!GROUPS.has(kind)||!Array.isArray(events)) throw new PublicError("Unsupported payload group",422);
+    const isHRV=hrvMapping!==null&&kind===hrvMapping.group;
+    if((!GROUPS.has(kind)&&!isHRV)||!Array.isArray(events)) throw new PublicError("Unsupported payload group",422);
     total+=events.length;
     if(total>MAX_EVENTS) throw new PublicError("Too many events",413);
     for(const event of events) {
       if(!object(event)||!validID(event.userId)||"callbackURL" in event||"callbackUrl" in event) throw new PublicError("Invalid push event",422);
       if(kind==="deregistrations"||kind==="userPermissionsChange") {
         controls.push({kind,id:event.userId,remaining:kind==="userPermissionsChange"&&Array.isArray(event.permissions)?normalizedPermissions(event.permissions):[]}); continue;
+      }
+      if(isHRV) {
+        // Map only the daily average. A missing measurement is not zero.
+        const item=normalizeHRVMeasurement({day:event.calendarDate,milliseconds:event[hrvMapping.averageField]});
+        if(!item) throw new PublicError("Invalid HRV summary",422);
+        data.push({kind:"normalizedHRV",id:event.userId,item});
+        continue;
       }
       if(kind==="activities") {
         const id=event.summaryId??event.activityId;
@@ -144,8 +152,8 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
     const newer=receivedAt===null?"":" WHERE excluded.received_at > ";
     let statement;
     if(kind==="normalizedHRV") {
-      // Internal normalized adapter only. validate() never accepts this group
-      // from a notification. Use the same health permission and receipt fence.
+      // Internal normalized adapter only, reached through a configured mapping.
+      // Use the same health permission and receipt fence.
       const hrv=normalizeHRVMeasurement(item);
       if(!hrv||receivedAt===null||permissions[kind]!==permissions.dailies) {ignored++;continue;}
       statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,hrv_milliseconds,received_at) SELECT ?,'hrv',?,?,?"+guard+
