@@ -18,7 +18,8 @@
     "GARMIN_AUTH_MODE": "unconfirmed",
     "GARMIN_INGRESS_REVIEWED": "false",
     "GARMIN_COMPLIANCE_REVIEWED": "false",
-    "GARMIN_PROCESSOR_REVIEWED": "false"
+    "GARMIN_PROCESSOR_REVIEWED": "false",
+    "GARMIN_GRANULAR_CONSENT_ENABLED": "false"
   },
   "d1_databases": [{
     "binding": "GARMIN_DB",
