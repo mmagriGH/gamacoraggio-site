@@ -19,6 +19,9 @@ export function normalizedPermissions(value) {
   if(!Array.isArray(list)||list.length>100||!list.every(x=>typeof x==="string"&&/^[A-Z0-9_]{1,80}$/.test(x))) return [];
   return [...new Set(list)].sort();
 }
+function storedPermissions(value) {
+  try { return normalizedPermissions(JSON.parse(value)); } catch { return []; }
+}
 export const start = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   await deleteExpiredFlows(env);
@@ -70,7 +73,7 @@ export const callback = context => run(context, async ({request,env}) => {
 export const status = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
-  return json({connected:!!conn,permissions:conn?normalizedPermissions(JSON.parse(conn.permissions_json)):[],lastUpdated:conn?.updated_at||null});
+  return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null});
 });
 export const disconnect = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
@@ -206,20 +209,44 @@ export async function ingestionState(env) {
       ? data.state : "unavailable";
   } catch {return "unavailable";}
 }
+// Independent display scope: never infer access from an account link or a
+// working delivery transport. All installations must explicitly grant it.
+export function displayScopes(rows,env) {
+  const a=env.GARMIN_ACTIVITY_PERMISSION,h=env.GARMIN_HEALTH_PERMISSION;
+  const configured=typeof a==="string"&&typeof h==="string"&&a!==h&&
+    /^[A-Z0-9_]{1,80}$/.test(a)&&/^[A-Z0-9_]{1,80}$/.test(h);
+  const grants=rows.map(row=>storedPermissions(row.permissions_json));
+  return {
+    activityAllowed:!!configured&&grants.length>0&&grants.every(g=>g.includes(a)),
+    healthAllowed:!!configured&&grants.length>0&&grants.every(g=>g.includes(h))
+  };
+}
 export const contextData = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
-  if(!conn) return json({connected:false,activities:[],health:[],guidance:null});
+  const none={activityAllowed:false,healthAllowed:false};
+  const empty=(connected,ingestionState)=>json({connected,activities:[],health:[],guidance:null,
+    delivery:null,access:none,ingestionState});
+  if(!conn) return empty(false,"not_configured");
+  const state=await ingestionState(env);
+  if(state!=="ready") return empty(true,state);
+  const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(conn.garmin_user_id).all()).results||[];
+  const before=await snapshot();
+  if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json)) return empty(true,state);
+  const access=displayScopes(before,env);
+  if(!access.activityAllowed&&!access.healthAllowed) return empty(true,state);
   const from=currentSeconds()-7*86400;
   const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
-    env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 60").bind(conn.garmin_user_id,from).all(),
-    env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC LIMIT 14").bind(conn.garmin_user_id).all(),
-    env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id).first(),
-    env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id).first()
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 60").bind(conn.garmin_user_id,from).all():null,
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT event_kind,observed_date,sleep_seconds,resting_hr FROM garmin_health WHERE garmin_user_id=? ORDER BY observed_date DESC LIMIT 14").bind(conn.garmin_user_id).all():null,
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id).first():null,
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=?").bind(conn.garmin_user_id).first():null
   ]);
-  const rows=activities.results||[];
-  return json({connected:true,activities:rows,health:health.results||[],guidance:null,
-    delivery:deliverySummary(activityDelivery,healthDelivery),ingestionState:await ingestionState(env)});
+  // Suppress results if consent/linkage changed while the queries ran.
+  const after=await snapshot();
+  if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
+  return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
+    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
