@@ -54,10 +54,19 @@ export async function verifySource(request,env) {
     !matchesNetworks(request.headers.get("CF-Connecting-IP"),settings.networks)||
     (settings.header!==null&&request.headers.get(settings.header)!==settings.client)) throw new PublicError("Unauthorized",401);
 }
+export function configuredHRVMapping(env) {
+  if(env.GARMIN_HRV_PAYLOAD_REVIEWED!=="true") return null;
+  const group=env.GARMIN_HRV_GROUP,averageField=env.GARMIN_HRV_AVERAGE_FIELD;
+  const identifier=v=>typeof v==="string"&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(v);
+  if(!identifier(group)||!identifier(averageField)||
+    ["activities","dailies","sleeps","deregistrations","userPermissionsChange","normalizedHRV","constructor","prototype"].includes(group)||
+    ["userId","calendarDate","constructor","prototype"].includes(averageField)) return null;
+  return {group,averageField};
+}
 function permissions(env) {
   const activity=env.GARMIN_ACTIVITY_PERMISSION,health=env.GARMIN_HEALTH_PERMISSION;
   if(!/^[A-Z0-9_]{1,80}$/.test(activity||"")||! /^(?:[A-Z0-9_]{1,80})$/.test(health||"")||activity===health) return null;
-  return {activities:activity,dailies:health,sleeps:health};
+  return {activities:activity,dailies:health,sleeps:health,...(configuredHRVMapping(env)?{normalizedHRV:health}:{})};
 }
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
@@ -66,7 +75,8 @@ export function transportState(env) {
   if(!auth||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
     env.GARMIN_INGRESS_REVIEWED!=="true"||env.GARMIN_COMPLIANCE_REVIEWED!=="true"||
     env.GARMIN_PROCESSOR_REVIEWED!=="true"||!permissions(env)||!env.GARMIN_DB||
-    !env.GARMIN_DELIVERY_QUEUE||! /^[A-Za-z0-9_-]{43}$/.test(env.GARMIN_QUEUE_KEY_B64||"")) return "not_configured";
+    !env.GARMIN_DELIVERY_QUEUE||! /^[A-Za-z0-9_-]{43}$/.test(env.GARMIN_QUEUE_KEY_B64||"")||
+    (env.GARMIN_HRV_PAYLOAD_REVIEWED==="true"&&!configuredHRVMapping(env))) return "not_configured";
   return "ready";
 }
 const queueCrypto=env=>({GARMIN_ENCRYPTION_KEY_B64:env.GARMIN_QUEUE_KEY_B64});
@@ -130,7 +140,7 @@ export default {
         // Do not automatically replay old or unversioned envelopes. Expired
         // control events also require operator review, not silent acknowledgement.
         if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
-        const events=validate(body.payload);
+        const events=validate(body.payload,configuredHRVMapping(env));
         await ingest(env.GARMIN_DB,events,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");
         message.ack();
       } catch {
