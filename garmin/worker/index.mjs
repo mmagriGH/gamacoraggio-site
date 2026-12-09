@@ -1,6 +1,6 @@
 // Standalone, opt-in ingestion boundary. No OAuth secrets or upstream URL fetches.
 import { PublicError, json, handleError, sha256, currentSeconds } from "../../functions/_lib/garmin-core.js";
-import { normalizedActivity } from "../../functions/_lib/garmin-handlers.js";
+import { normalizedActivity, normalizedPermissions } from "../../functions/_lib/garmin-handlers.js";
 
 const MAX_BYTES=262144, MAX_EVENTS=100;
 const GROUPS=new Set(["activities","dailies","sleeps","deregistrations","userPermissionsChange"]);
@@ -34,8 +34,7 @@ export function readiness(env) {
 }
 export function hasPermission(serialized,permission) {
   try {
-    const p=JSON.parse(serialized);
-    return Array.isArray(p) && p.every(v=>typeof v==="string") && p.includes(permission);
+    return normalizedPermissions(JSON.parse(serialized)).includes(permission);
   } catch { return false; }
 }
 
