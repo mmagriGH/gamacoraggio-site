@@ -6,7 +6,7 @@ import {
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
   garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance,normalizedActivity,deliverySummary,push} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -178,4 +178,11 @@ test("authenticated push distinguishes unsupported, malformed and unassociated e
   const response=await push({request,env:{...env,GARMIN_DB:db,GARMIN_PUSH_ENABLED:"true"}});
   assert.equal(response.status,200);
   assert.deepEqual(await response.json(),{accepted:0,unsupportedGroups:1,invalidEvents:2,unknownAccounts:1});
+});
+
+test("Pages delivery status is fail-closed without a verified service binding",async()=>{
+  assert.equal(await ingestionState({}),"not_configured");
+  assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response("bad",{status:500})}}),"unavailable");
+  assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"disabled"}))}}),"disabled");
+  assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}}),"ready");
 });
