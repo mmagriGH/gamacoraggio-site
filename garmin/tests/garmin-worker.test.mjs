@@ -380,3 +380,31 @@ test("successful disconnect removes unchanged account after upstream revocation"
   assert.equal(result.status,200);
   assert.equal(f.count("garmin_connections"),0);
 });
+
+test("reviewed HRV adapter maps only the configured average through the queue and consent boundary",async t=>{
+  const f=fixture(t);
+  f.sql.exec(readFileSync(new URL("../migrations/0001_hrv.sql",import.meta.url),"utf8"));
+  const {default:transport,configuredHRVMapping,transportState}=await import("../worker/transport.mjs");
+  const now=Math.floor(Date.now()/1000);
+  const payload={fixtureNightly:[{userId:id,calendarDate:"2026-01-02",fixtureAverage:57,fixtureMaximum:90}]};
+  const key=Buffer.alloc(32,42).toString("base64url");
+  let ack=0,retry=0;
+  const env={...f.env,GARMIN_INGRESS_REVIEWED:"true",GARMIN_COMPLIANCE_REVIEWED:"true",
+    GARMIN_PROCESSOR_REVIEWED:"true",GARMIN_DELIVERY_QUEUE:{send:async()=>{}},
+    GARMIN_QUEUE_KEY_B64:key,GARMIN_HRV_GROUP:"fixtureNightly",GARMIN_HRV_AVERAGE_FIELD:"fixtureAverage"};
+  const sealed=await seal({GARMIN_ENCRYPTION_KEY_B64:key},JSON.stringify({receivedAt:now,payload}));
+  const message={body:{version:2,sealed},ack(){ack++;},retry(){retry++;}};
+  assert.equal(configuredHRVMapping(env),null);
+  await transport.queue({messages:[message]},env);
+  assert.equal(retry,1);assert.equal(ack,0);assert.equal(f.count("garmin_health"),0);
+  const reviewed={...env,GARMIN_HRV_PAYLOAD_REVIEWED:"true"};
+  assert.equal(transportState(reviewed),"ready");
+  assert.equal(transportState({...reviewed,GARMIN_HRV_GROUP:"activities"}),"not_configured");
+  assert.throws(()=>validate({fixtureNightly:[{userId:id,calendarDate:"2026-01-02",fixtureMaximum:90}]},configuredHRVMapping(reviewed)));
+  await transport.queue({messages:[message]},reviewed);
+  assert.equal(ack,1);
+  assert.equal(f.sql.prepare("SELECT hrv_milliseconds FROM garmin_health WHERE event_kind='hrv'").get().hrv_milliseconds,57);
+  await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id}]}),scopes);
+  await transport.queue({messages:[message]},reviewed);
+  assert.equal(f.count("garmin_health"),0);
+});
