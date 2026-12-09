@@ -58,7 +58,7 @@ export const callback = context => run(context, async ({request,env}) => {
   const now=currentSeconds();
   await env.GARMIN_DB.prepare(
     "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) "+
-    "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=excluded.updated_at"
+    "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=MAX(garmin_connections.updated_at+1,excluded.updated_at)"
   ).bind(flow.device_hash,identity.userId,
     await seal(env,token.access_token),await seal(env,token.refresh_token),
     now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
