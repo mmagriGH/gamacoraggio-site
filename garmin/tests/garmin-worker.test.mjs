@@ -324,3 +324,34 @@ test("extended history is opt-in, bounded and preserves category consent",async 
   const disabled=await read({...extended,GARMIN_INGESTION:undefined});
   assert.equal(disabled.activities.length,0);assert.equal(disabled.health.length,0);
 });
+
+test("internal HRV migration preserves legacy records and fences stale receipts",async t=>{
+  const f=fixture(t),now=Math.floor(Date.now()/1000);
+  await ingest(f.env.GARMIN_DB,validate({sleeps:[{userId:id,calendarDate:"2026-01-01",durationInSeconds:25200}]}),scopes);
+  f.sql.exec(readFileSync(new URL("../migrations/0001_hrv.sql",import.meta.url),"utf8"));
+  assert.equal(f.sql.prepare("SELECT sleep_seconds FROM garmin_health").get().sleep_seconds,25200);
+  const hScopes={...scopes,normalizedHRV:scopes.dailies};
+  const event=milliseconds=>({controls:[],data:[{kind:"normalizedHRV",id,item:{day:"2026-01-01",milliseconds}}]});
+  assert.throws(()=>validate({normalizedHRV:[]}));
+  assert.equal((await ingest(f.env.GARMIN_DB,event(54),hScopes,now-1)).accepted,1);
+  assert.equal((await ingest(f.env.GARMIN_DB,event(20),hScopes,now-2)).ignored,1);
+  assert.equal((await ingest(f.env.GARMIN_DB,event(0),hScopes,now)).ignored,1);
+  assert.equal(f.sql.prepare("SELECT hrv_milliseconds FROM garmin_health WHERE event_kind='hrv'").get().hrv_milliseconds,54);
+  await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_ACTIVITY"]}]}),hScopes,now,true);
+  assert.equal(f.count("garmin_health"),0);
+  assert.equal((await ingest(f.env.GARMIN_DB,event(60),hScopes,now)).ignored,1);
+});
+test("HRV context and receipt metadata remain hidden unless independently reviewed",async t=>{
+  const f=await authorizedFixture(t);
+  f.sql.exec(readFileSync(new URL("../migrations/0001_hrv.sql",import.meta.url),"utf8"));
+  const now=Math.floor(Date.now()/1000),day=new Date(now*1000).toISOString().slice(0,10);
+  f.sql.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,hrv_milliseconds,received_at) VALUES (?,'hrv',?,?,?)").run(id,day,54,now);
+  const read=async env=>(await (await contextData({request:f.request,env})).json());
+  const hidden=await read(f.env);
+  assert.equal(hidden.health.length,0);assert.equal(hidden.delivery.healthRecordCount,0);
+  const reviewed={...f.env,GARMIN_HRV_DISPLAY_REVIEWED:"true",GARMIN_EXTENDED_HISTORY_REVIEWED:"true"};
+  const shown=await read(reviewed);
+  assert.equal(shown.health[0].hrv_milliseconds,54);assert.equal(shown.delivery.healthRecordCount,1);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
+  assert.equal((await read(reviewed)).health.length,0);
+});
