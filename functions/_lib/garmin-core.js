@@ -131,17 +131,36 @@ export async function garminAuthorized(url,accessToken,method="GET") {
 export async function connected(env,hash) {
   return env.GARMIN_DB.prepare("SELECT * FROM garmin_connections WHERE device_hash = ?").bind(hash).first();
 }
+// A negative access expiry is a durable refresh claim, not an expiry time.
+// No automatic lease stealing: if the upstream result is ambiguous, the old
+// refresh token may already have been rotated. Reauthorize instead of retrying.
+// This protects concurrent refreshes without requiring a schema change.
 export async function validAccessToken(env,connection) {
+  if(connection.access_expires_at===-1) throw new PublicError("Garmin refresh is pending or interrupted; reconnect if it does not resolve",409);
   if(connection.access_expires_at>currentSeconds()+600) return unseal(env,connection.access_ciphertext);
   if(!connection.refresh_ciphertext || (connection.refresh_expires_at && connection.refresh_expires_at<=currentSeconds())) throw new PublicError("Garmin authorization expired; reconnect your account",401);
-  const token=await tokenRequest(env,{grant_type:"refresh_token",refresh_token:await unseal(env,connection.refresh_ciphertext)});
+  const refresh=await unseal(env,connection.refresh_ciphertext);
+  const claim=await env.GARMIN_DB.prepare(
+    "UPDATE garmin_connections SET access_expires_at=-1 WHERE device_hash=? AND garmin_user_id=? AND access_expires_at=? AND refresh_ciphertext=? AND access_ciphertext=? AND updated_at=? AND NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND access_expires_at=-1)"
+  ).bind(connection.device_hash,connection.garmin_user_id,connection.access_expires_at,connection.refresh_ciphertext,connection.access_ciphertext,connection.updated_at,connection.garmin_user_id).run();
+  if(claim.meta?.changes!==1) throw new PublicError("Garmin connection changed or refresh is already pending; check the connection again",409);
+  // Do not release an ambiguous claim after a timeout, rejected response or
+  // failed database write. A successful same-installation reauthorization
+  // replaces the claimed row; an old in-flight refresh must not overwrite it.
+  const token=await tokenRequest(env,{grant_type:"refresh_token",refresh_token:refresh});
   const now=currentSeconds();
-  await env.GARMIN_DB.prepare("UPDATE garmin_connections SET access_ciphertext=?,refresh_ciphertext=?,access_expires_at=?,refresh_expires_at=?,updated_at=? WHERE device_hash=?").bind(
+  const expires=Number(token.expires_in??3600);
+  const refreshExpires=token.refresh_token_expires_in==null?null:Number(token.refresh_token_expires_in);
+  if(!Number.isSafeInteger(expires)||expires<=0||expires>31536000||
+     (refreshExpires!==null&&(!Number.isSafeInteger(refreshExpires)||refreshExpires<=0||refreshExpires>31536000))) throw new PublicError("Garmin returned invalid credential expiry; reconnect your account",502);
+  const saved=await env.GARMIN_DB.prepare(
+    "UPDATE garmin_connections SET access_ciphertext=?,refresh_ciphertext=?,access_expires_at=?,refresh_expires_at=?,updated_at=MAX(updated_at+1,?) WHERE device_hash=? AND garmin_user_id=? AND access_expires_at=-1 AND refresh_ciphertext=? AND access_ciphertext=? AND updated_at=?"
+  ).bind(
     await seal(env,token.access_token),await seal(env,token.refresh_token),
-    now+Number(token.expires_in||3600),
-    token.refresh_token_expires_in ? now+Number(token.refresh_token_expires_in) : connection.refresh_expires_at,
-    now,connection.device_hash
+    now+expires,refreshExpires===null?connection.refresh_expires_at:now+refreshExpires,
+    now,connection.device_hash,connection.garmin_user_id,connection.refresh_ciphertext,connection.access_ciphertext,connection.updated_at
   ).run();
+  if(saved.meta?.changes!==1) throw new PublicError("Garmin connection changed during refresh; reconnect your account",409);
   return token.access_token;
 }
 export async function deleteExpiredFlows(env) {
