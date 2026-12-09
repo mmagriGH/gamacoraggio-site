@@ -1,0 +1,94 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {webcrypto} from "node:crypto";
+import transport,{parseNetworks,matchesNetworks,transportState} from "../worker/transport.mjs";
+import {normalizedPermissions} from "../../functions/_lib/garmin-handlers.js";
+import {unseal} from "../../functions/_lib/garmin-core.js";
+if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
+
+const source="192.0.2.10", client="fixture_client", key=Buffer.alloc(32,42).toString("base64url");
+const env={
+  GARMIN_PUSH_ENABLED:"true",GARMIN_AUTH_MODE:"source_network",
+  GARMIN_SECURITY_REVIEWED:"true",GARMIN_PAYLOAD_REVIEWED:"true",
+  GARMIN_INGRESS_REVIEWED:"true",GARMIN_COMPLIANCE_REVIEWED:"true",
+  GARMIN_PROCESSOR_REVIEWED:"true",
+  GARMIN_SOURCE_NETWORKS:"192.0.2.0/24,198.51.100.8/32",
+  GARMIN_SOURCE_CLIENT_HEADER:"fixture-client-id",GARMIN_SOURCE_CLIENT_ID:client,
+  GARMIN_ACTIVITY_PERMISSION:"FIXTURE_ACTIVITY",GARMIN_HEALTH_PERMISSION:"FIXTURE_HEALTH",
+  GARMIN_QUEUE_KEY_B64:key,
+  GARMIN_DB:{prepare(){throw Error("Unexpected synchronous database access");}},
+  GARMIN_DELIVERY_QUEUE:{send:async()=>{}}
+};
+const body={activities:[{userId:"fixture_user",summaryId:"fixture_record"}]};
+function request({headers={},cf={},payload=body,query=""}={}) {
+  const r=new Request("https://fixture.invalid/endurostrength/api/garmin/push"+query,{
+    method:"POST",headers:{"Content-Type":"application/json","CF-Connecting-IP":source,"fixture-client-id":client,...headers},
+    body:typeof payload==="string"?payload:JSON.stringify(payload)
+  });
+  if(cf!==null) Object.defineProperty(r,"cf",{value:cf});
+  return r;
+}
+test("network matching uses strict CIDR boundaries and rejects broad/malformed configuration",()=>{
+  const n=parseNetworks(env.GARMIN_SOURCE_NETWORKS);
+  for(const addr of ["192.0.2.0","192.0.2.255","198.51.100.8"]) assert.equal(matchesNetworks(addr,n),true);
+  for(const addr of ["192.0.3.0","198.51.100.9","192.0.2.10, 1.2.3.4","::ffff:192.0.2.10","192.00.2.10"]) assert.equal(matchesNetworks(addr,n),false);
+  for(const entry of ["0.0.0.0/0","192.0.2.10/24","192.0.2.0/33","256.1.2.3/32","192.0.2.0/24,","", "192.0.2.0"]) assert.equal(parseNetworks(entry),null);
+});
+test("all independent gates and queue are required",()=>{
+  assert.equal(transportState(env),"ready");
+  for(const gate of ["GARMIN_SECURITY_REVIEWED","GARMIN_PAYLOAD_REVIEWED","GARMIN_INGRESS_REVIEWED","GARMIN_COMPLIANCE_REVIEWED","GARMIN_PROCESSOR_REVIEWED"]) {
+    assert.equal(transportState({...env,[gate]:"false"}),"not_configured");
+  }
+  assert.equal(transportState({...env,GARMIN_DELIVERY_QUEUE:undefined}),"not_configured");
+  assert.equal(transportState({...env,GARMIN_PUSH_ENABLED:"false"}),"disabled");
+});
+test("rejects untrusted source, spoofed forwarding metadata and incorrect client identity",async()=>{
+  for(const options of [
+    {headers:{"CF-Connecting-IP":"203.0.113.4","X-Forwarded-For":source,"X-Real-IP":source}},
+    {headers:{"fixture-client-id":"wrong_client"}},
+    {headers:{"CF-Worker":"example.invalid"}},
+    {cf:{worker:{upstream_zone:"fixture.invalid"}}},
+    {cf:null},{query:"?key=fixture"}
+  ]) assert.equal((await transport.fetch(request(options),env)).status,401);
+});
+test("acknowledges only after encrypted queue receipt, with no synchronous DB write",async()=>{
+  let sent, finish, started;
+  const entered=new Promise(resolve=>started=resolve);
+  const pending=new Promise(resolve=>finish=resolve);
+  const e={...env,GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;started();await pending;}}};
+  let completed=false;
+  const response=transport.fetch(request(),e).then(r=>{completed=true;return r;});
+  await entered;
+  assert.equal(completed,false);
+  assert.equal(sent.version,1);
+  assert.equal(JSON.stringify(sent).includes("fixture_user"),false);
+  assert.deepEqual(JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed)),body);
+  finish();
+  assert.equal((await response).status,200);
+});
+test("queue failure does not acknowledge, disabled gate does not enqueue",async()=>{
+  let count=0;
+  const e={...env,GARMIN_DELIVERY_QUEUE:{async send(){count++;throw Error("fixture failure");}}};
+  assert.equal((await transport.fetch(request(),e)).status,503);
+  assert.equal(count,1);
+  assert.equal((await transport.fetch(request(),{...e,GARMIN_PUSH_ENABLED:"false"})).status,503);
+  assert.equal(count,1);
+});
+test("rejects oversize and malformed transport input",async()=>{
+  assert.equal((await transport.fetch(request({payload:"x".repeat(81921)}),env)).status,413);
+  assert.equal((await transport.fetch(request({payload:"not-json"}),env)).status,400);
+  assert.equal((await transport.fetch(request({payload:{bad:1}}),env)).status,400);
+});
+test("consumer retries rather than acknowledging while disabled or on invalid ciphertext",async()=>{
+  let ack=0,retry=0;
+  const message={body:{version:1,sealed:"bad"},ack(){ack++;},retry(){retry++;}};
+  await transport.queue({messages:[message]},{...env,GARMIN_PUSH_ENABLED:"false"});
+  await transport.queue({messages:[message]},env);
+  assert.equal(ack,0);assert.equal(retry,2);
+});
+test("permission normalization handles legacy response envelopes and refuses invalid grants",()=>{
+  assert.deepEqual(normalizedPermissions({permissions:["FIXTURE_HEALTH","FIXTURE_ACTIVITY","FIXTURE_HEALTH"]}),["FIXTURE_ACTIVITY","FIXTURE_HEALTH"]);
+  assert.deepEqual(normalizedPermissions(["FIXTURE_ACTIVITY",true]),[]);
+  assert.deepEqual(normalizedPermissions({permissions:"FIXTURE_ACTIVITY"}),[]);
+  assert.deepEqual(normalizedPermissions(null),[]);
+});
