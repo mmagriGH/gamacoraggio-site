@@ -61,7 +61,7 @@ export function transportState(env) {
   if(!auth||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
     env.GARMIN_INGRESS_REVIEWED!=="true"||env.GARMIN_COMPLIANCE_REVIEWED!=="true"||
     env.GARMIN_PROCESSOR_REVIEWED!=="true"||!permissions(env)||!env.GARMIN_DB||
-    !env.GARMIN_DELIVERY_QUEUE||typeof env.GARMIN_QUEUE_KEY_B64!=="string") return "not_configured";
+    !env.GARMIN_DELIVERY_QUEUE||! /^[A-Za-z0-9_-]{43}$/.test(env.GARMIN_QUEUE_KEY_B64||"")) return "not_configured";
   return "ready";
 }
 const queueCrypto=env=>({GARMIN_ENCRYPTION_KEY_B64:env.GARMIN_QUEUE_KEY_B64});
