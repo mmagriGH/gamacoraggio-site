@@ -304,3 +304,26 @@ test("unambiguous queued deregistration deletes all older installations",async t
   await ingest(f.env.GARMIN_DB,validate({deregistrations:[{userId:id}]}),scopes,now);
   assert.equal(f.count("garmin_connections"),0);
 });
+
+test("extended history is opt-in, bounded and preserves category consent",async t=>{
+  const f=await authorizedFixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const day=n=>new Date((now-n*86400)*1000).toISOString().slice(0,10);
+  await ingest(f.env.GARMIN_DB,validate({activities:[
+    {...activity,summaryId:"recent",startTimeInSeconds:now-3600},
+    {...activity,summaryId:"baseline",startTimeInSeconds:now-20*86400},
+    {...activity,summaryId:"outside",startTimeInSeconds:now-32*86400}
+  ],sleeps:Array.from({length:30},(_,i)=>({userId:id,calendarDate:day(i),durationInSeconds:25200}))}),scopes);
+  const read=async env=>(await (await contextData({request:f.request,env})).json());
+  const normal=await read(f.env);
+  assert.equal(normal.activities.length,1);assert.equal(normal.health.length,14);
+  const extended={...f.env,GARMIN_EXTENDED_HISTORY_REVIEWED:"true"};
+  const result=await read(extended);
+  assert.deepEqual(result.activities.map(a=>a.external_id),["recent","baseline"]);
+  assert.equal(result.health.length,30);assert.equal(result.guidance,null);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
+  const revoked=await read(extended);
+  assert.equal(revoked.health.length,0);assert.equal(revoked.activities.length,2);
+  const disabled=await read({...extended,GARMIN_INGESTION:undefined});
+  assert.equal(disabled.activities.length,0);assert.equal(disabled.health.length,0);
+});
