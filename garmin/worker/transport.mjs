@@ -45,7 +45,7 @@ export async function verifySource(request,env) {
   // Verify platform routing, same-zone subrequests and alternate entrypoints
   // independently before setting the ingress review gate.
   if(env.GARMIN_AUTH_MODE!=="source_network"||!settings||
-    !request.cf||request.cf.worker||
+    !request.cf||request.cf.worker||request.headers.has("CF-Worker")||
     !matchesNetworks(request.headers.get("CF-Connecting-IP"),settings.networks)||
     request.headers.get(settings.header)!==settings.client) throw new PublicError("Unauthorized",401);
 }
@@ -98,7 +98,8 @@ export default {
       if(request.method!=="POST") throw new PublicError("Method not allowed",405);
       await verifySource(request,env);
       if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
-      const body=await readBounded(request);
+      let body;
+      try {body=await readBounded(request);} catch(e) {if(e instanceof PublicError) throw e; throw new PublicError("Invalid request body",400);}
       let parsed;
       try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
       if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)||!Object.keys(parsed).length||
