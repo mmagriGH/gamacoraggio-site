@@ -89,21 +89,33 @@ export const disconnect = context => run(context, async ({request,env}) => {
     env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
     env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)
   ]);
+  const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,updated_at,permissions_json FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(id).all()).results||[];
+  const before=await snapshot();
   const current=await connected(env,hash);
   if(!current) return json({connected:false,deletedData:true});
-  if(current.garmin_user_id!==id) throw new PublicError("Connection changed; check Garmin permissions again",409);
+  if(current.garmin_user_id!==id||current.permissions_json!=="[]"||
+    !before.some(row=>row.device_hash===hash&&row.updated_at===current.updated_at)||
+    before.some(row=>row.permissions_json!=="[]")) throw new PublicError("Connection changed; check Garmin permissions again",409);
   try {
     const access=await validAccessToken(env,current);
     await garminAuthorized(GARMIN_REVOKE,access,"DELETE");
   } catch {
     throw new PublicError("Imported data was deleted and local import stopped. Garmin revocation was not confirmed; remove EnduroStrength in Garmin Connected Apps or retry disconnect.",502);
   }
+  // A provider revoke may affect a newly authorized grant upstream. Never
+  // treat a late response as proof that new local credentials can be deleted.
+  // A refresh during revoke can advance the boundary too: require retry.
+  // Compare the full account snapshot inside the atomic batch, not just
+  // before it. Keep the connections until dependent deletes have run.
+  const expected=JSON.stringify(before.map(row=>[row.device_hash,row.updated_at,row.permissions_json]));
+  const guard=" AND (SELECT COALESCE(json_group_array(json_array(device_hash,updated_at,permissions_json)),'[]') FROM (SELECT device_hash,updated_at,permissions_json FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))=?";
   await env.GARMIN_DB.batch([
-    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)
+    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)"+guard).bind(id,id,expected),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?"+guard).bind(id,id,expected),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,id,expected),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?"+guard).bind(id,id,expected)
   ]);
+  if((await snapshot()).length) throw new PublicError("Garmin connection changed during revocation; verify Connected Apps and reconnect if necessary",409);
   return json({connected:false,deletedData:true});
 });
 function dateFromSeconds(n) {
