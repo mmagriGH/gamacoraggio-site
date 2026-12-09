@@ -39,3 +39,26 @@ Use an independent 32-byte random base64url queue encryption key stored as GARMI
 - Verify unauthorized denial, disabled healthcheck and no changes to existing OAuth or database rows after deployment.
 
 Do not set GARMIN_PUSH_ENABLED or any of GARMIN_SECURITY_REVIEWED, GARMIN_PAYLOAD_REVIEWED, GARMIN_INGRESS_REVIEWED, GARMIN_COMPLIANCE_REVIEWED, GARMIN_PROCESSOR_REVIEWED to true for real traffic. Do not configure provider endpoints or change existing OAuth credentials. No production activation or schema migration is included in this revision.
+
+
+## Receipt and consent hardening (supersedes earlier local test instructions)
+
+The first local fixture verified receipt, storage, duplicate totals, deletion and dead-letter routing. This revision changes the queue envelope to version 2, containing an encrypted server receipt timestamp and payload. Never automatically replay version 1 or expired envelopes. The consumer retries them to the dead-letter destination rather than writing data. The existing deployed preview uses the previous version; leave it disabled. Use a fresh disposable local database and queues for the new regression pass, not the old fixture queue with an intentional failure in it.
+
+Receipt-time fencing uses the existing connection updated_at field and rejects ties conservatively. A queue retry cannot overwrite a record with a newer receipt; a queued data message cannot write across a more recent connection/permission change. This is not provider-event ordering: an old notification arriving for the first time after reconnect can still look new, and a delayed control can conservatively revoke a newer grant. The field is second-resolution and may also advance on token refresh, so legitimate same-second events can be suppressed. Do not authorize real ingestion until the source-event identity/order and control semantics are independently reviewed.
+
+The separately configured GARMIN_GRANULAR_CONSENT_ENABLED flag defaults to false. With it enabled in a synthetic environment, a validated notice can only remove already verified grants. Imported records are removed by category if any linked installation lacks that category. Missing/malformed notices clear all grants. It is not permission acquisition; reauthorization remains required for added grants. Keep the flag off on the deployed Worker until approved.
+
+A withdrawal also invalidates outstanding authorization flows for linked installations. Explicit user disconnect clears grants and deletes imported records before requesting upstream revocation. If upstream revocation fails, encrypted credentials are retained only to retry revocation; the UI must show that provider revocation was not confirmed. The refresh path atomically claims a connection with access_expires_at=-1 and blocks other same-account refresh attempts during the claim. A failed/ambiguous upstream refresh must not automatically reuse the previous token. Same-installation reauthorization can replace the claimed row; the prior refresh result is fenced out. Interrupted claims may require authorized recovery and can block other installations; do not clear claims or reuse old refresh credentials manually. Remaining cross-install token-lifecycle and provider-side disconnect/relink races require review.
+
+The Pages display boundary requires explicit activity and health scope mappings in its own environment, plus a ready delivery service and matching current grants across all linked installations. Missing settings or changed consent suppress records and delivery counts; no provider-derived recommendations are returned. Do not set provider-specific values in source control. Client data remains in the isolated provider screen; do not merge it into history, coaching, backups, analytics or external processing pending authorization and provenance audit.
+
+## Dead-letter operations (disabled preview)
+
+- Keep the live delivery gates false. No real records should be accepted. Confirm actual source and DLQ retention settings in the authorized dashboard, including any differences by plan and jurisdiction. Do not assume retention from successful local routing.
+- Monitor aggregate queue depth, failure counts and age only. Do not log or export bodies, user IDs, keys or decrypted data.
+- No automatic DLQ redrive. Legacy, expired, malformed and revoked-scope deliveries must not be restored. Reauthorize source data only through an approved flow; an old queue receipt is not new consent.
+- Before live traffic, define how consent withdrawal affects queued/failed records, approved retention, deletion evidence, key rotation, alerting and incident escalation. Purging an entire shared queue is not a substitute for a per-user deletion policy.
+- No cloud deployment, remote D1 schema migration, provider endpoint registration or key rotation is required for the new local unit-test pass. No schema changes in this revision.
+
+Run (cd garmin && npm test) and retain results. Re-run the isolated Worker exercise after the automated pass using a fresh synthetic configuration and the updated source files. For the receipt-fence test, ensure the synthetic connection updated_at is strictly earlier than the message receipt (same-second ties intentionally deny). Do not deploy the local test configuration.
