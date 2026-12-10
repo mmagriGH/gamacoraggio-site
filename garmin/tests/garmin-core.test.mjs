@@ -4,7 +4,7 @@ import {webcrypto} from "node:crypto";
 import {
   PublicError, randomSecret, sha256, pkceChallenge, seal, unseal,
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
-  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount
+  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount, requireReviewedOAuthAccess
 } from "../../functions/_lib/garmin-core.js";
 import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState,reviewedGarminUses} from "../../functions/_lib/garmin-handlers.js";
 
@@ -212,4 +212,12 @@ test("Garmin planning and AI require independent production reviews and cannot r
   assert.equal(reviewedGarminUses({...reviewed,GARMIN_MODEL_PROCESSOR_REVIEWED:"false"},access,null).aiAllowed,false);
   assert.equal(reviewedGarminUses({...reviewed,GARMIN_PLANNING_REVIEWED:"false"},access,null).aiAllowed,false);
   assert.equal(reviewedGarminUses(reviewed,{activityAllowed:false},null).planningAllowed,false);
+});
+
+test("production OAuth requires explicit reviewed environment; withdrawal can continue while disabled",()=>{
+  assert.throws(()=>requireReviewedOAuthAccess({}),e=>e.status===503);
+  assert.throws(()=>requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production"}),e=>e.status===503);
+  assert.equal(requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true"}),null);
+  assert.doesNotThrow(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false"},true));
+  assert.throws(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false",GARMIN_DB:undefined},true),e=>e.status===503);
 });

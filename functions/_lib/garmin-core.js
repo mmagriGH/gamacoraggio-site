@@ -51,8 +51,8 @@ export function html(message, status = 200, connected = false) {
 export function handleError(error) {
   return json({error:error instanceof PublicError ? error.message : "Service temporarily unavailable"}, error instanceof PublicError ? error.status : 503);
 }
-export function requireReady(env) {
-  if (env.GARMIN_INTEGRATION_ENABLED !== "true") throw new PublicError("Garmin integration is not yet enabled",503);
+export function requireReady(env,allowWithdrawal=false) {
+  if (!allowWithdrawal && env.GARMIN_INTEGRATION_ENABLED !== "true") throw new PublicError("Garmin integration is not yet enabled",503);
   for (const key of ["GARMIN_DB","GARMIN_CLIENT_ID","GARMIN_CLIENT_SECRET","GARMIN_ENCRYPTION_KEY_B64"]) {
     if (!env[key]) throw new PublicError("Garmin integration is not configured",503);
   }
@@ -72,6 +72,16 @@ export function requireOAuthPilot(env,now=currentSeconds()) {
     !Number.isSafeInteger(expires)||expires<=now||expires-now>86400)
     throw new PublicError("Garmin pilot is unavailable",503);
   return {digest,expires,stage:env.GARMIN_PILOT_STAGE};
+}
+// Production OAuth requires separate approval. Missing preview config never
+// falls back to the production account namespace.
+export function requireReviewedOAuthAccess(env,now=currentSeconds()) {
+  const pilot=requireOAuthPilot(env,now);
+  if(pilot) return pilot;
+  if(env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="production"||
+    env.GARMIN_PRODUCTION_OAUTH_REVIEWED!=="true")
+    throw new PublicError("Garmin production authorization is not enabled",503);
+  return null;
 }
 export async function requireOAuthPilotAccount(env,userID,now=currentSeconds()) {
   const pilot=requireOAuthPilot(env,now);

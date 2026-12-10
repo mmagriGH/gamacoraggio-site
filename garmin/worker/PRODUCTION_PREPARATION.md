@@ -22,3 +22,12 @@ No live endpoint registration, real data processing, production merge, key trans
 ## Bounded preview pilot
 
 Network-only transport cannot become ready outside preview or without a single-account SHA-256 allowlist and a pilot expiration no more than 24 hours ahead. Configure `GARMIN_DEPLOYMENT_ENVIRONMENT=preview`, `GARMIN_PILOT_ACCOUNT_SHA256`, `GARMIN_PILOT_EXPIRES_AT` (Unix seconds), and `GARMIN_PILOT_STAGE` (controls, activities, wellness). Keep the digest in a secret, never source control. The consumer rechecks the scope before storage; do not replay dead letters automatically. Scope rejection is a non-success response; do not release unsupported subscriptions. Pause and drain the queue before reducing scope or expiration. All original review gates remain required. The pilot limits impact but does not establish authentication or legal approval. Same-zone Worker subrequests can bypass target WAF rules; review all same-zone callers and independently test ingress before accepting data. Do not use network-only mode for public production. 
+
+
+## December 10 coordinated review gates
+
+This source is not deployment authorization. Leave production disabled until partner, processor, ingress authentication, privacy/retention and physical validation gates are satisfied. Pages and Worker use isolated environments and credentials. Pages preview must have the same authorized pilot account digest, stage and expiry as the Worker. Never publish the digest or credentials.
+
+Later approved production Pages configuration requires explicit review of GARMIN_DEPLOYMENT_ENVIRONMENT=production, GARMIN_PRODUCTION_OAUTH_REVIEWED, GARMIN_ACTIVITY_DISPLAY_REVIEWED, GARMIN_WELLNESS_DISPLAY_REVIEWED, and existing independent HRV/extended-history gates. Planning, AI, and model processing require distinct GARMIN_PLANNING_REVIEWED, GARMIN_AI_REVIEWED, and GARMIN_MODEL_PROCESSOR_REVIEWED attestations as well as client review flags and fresh athlete consent. Preview cannot grant these uses.
+
+Configure the same approved GARMIN_RETENTION_DAYS and GARMIN_RETENTION_REVIEWED in Pages and Worker only after review (1–30 days). Cleanup, read-time filtering and consumer replay checks share the policy. Worker production additionally requires GARMIN_PRODUCTION_INGRESS_REVIEWED and GARMIN_QUEUE_RETENTION_REVIEWED. These flags do not configure actual queue/DLQ retention or D1 recovery policy: verify those separately. No live data or production deployment is needed for npm regression tests.

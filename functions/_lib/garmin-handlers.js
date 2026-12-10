@@ -2,11 +2,11 @@ import {
   callbackURL, GARMIN_AUTHORIZE, GARMIN_USER_ID, GARMIN_PERMISSIONS, GARMIN_REVOKE,
   currentSeconds, PublicError, json, html, handleError, requireReady, randomSecret,
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
-  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy
+  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess
 } from "./garmin-core.js";
 
-const run = async (context, handler, asHtml = false) => {
-  try { requireReady(context.env); return await handler(context); }
+const run = async (context, handler, asHtml = false, allowWithdrawal = false) => {
+  try { requireReady(context.env,allowWithdrawal); return await handler(context); }
   catch (error) {
     if (asHtml) return html(error instanceof PublicError ? error.message : "Could not complete Garmin authorization", error instanceof PublicError ? error.status : 503);
     return handleError(error);
@@ -23,7 +23,7 @@ function storedPermissions(value) {
   try { return normalizedPermissions(JSON.parse(value)); } catch { return []; }
 }
 export const start = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
   const existing=await connected(env,hash);
   if(existing) await requireOAuthPilotAccount(env,existing.garmin_user_id);
@@ -40,7 +40,7 @@ export const start = context => run(context, async ({request,env}) => {
   return json({authorizationURL:url.toString(),expiresIn:600});
 });
 export const callback = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const args=new URL(request.url).searchParams;
   const state=args.get("state") || "";
   if(!/^[A-Za-z0-9_-]{43}$/.test(state)) throw new PublicError("Invalid authorization state",400);
@@ -77,7 +77,7 @@ export const callback = context => run(context, async ({request,env}) => {
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   if(conn) await requireOAuthPilotAccount(env,conn.garmin_user_id);
@@ -87,7 +87,7 @@ export const status = context => run(context, async ({request,env}) => {
 // An observed permission discrepancy quarantines the account; never add grants.
 // Do not return the account ID, token, or raw upstream permission response.
 export const verifyAuthorization = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
   let conn=await connected(env,hash);
   if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
@@ -192,7 +192,7 @@ export const disconnect = context => run(context, async ({request,env}) => {
   ]);
   if((await snapshot()).length) throw new PublicError("Garmin connection changed during revocation; verify Connected Apps and reconnect if necessary",409);
   return json({connected:false,deletedData:true});
-});
+},false,true);
 function dateFromSeconds(n) {
   if(!Number.isFinite(n)) return null;
   const d=new Date(n*1000);
@@ -284,7 +284,7 @@ export function reviewedGarminUses(env,access,pilot) {
   return {planningAllowed,processorAllowed,aiAllowed};
 }
 export const contextData = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   const none={activityAllowed:false,healthAllowed:false};
@@ -299,8 +299,9 @@ export const contextData = context => run(context, async ({request,env}) => {
   if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json)) return empty(true,state);
   const granted=displayScopes(before,env);
   const activePilot=requireOAuthPilot(env);
-  const access={activityAllowed:granted.activityAllowed&&activePilot?.stage!=="controls",
-    healthAllowed:granted.healthAllowed&&(!activePilot||activePilot.stage==="wellness")};
+  const access={
+    activityAllowed:granted.activityAllowed&&(activePilot?activePilot.stage!=="controls":env.GARMIN_ACTIVITY_DISPLAY_REVIEWED==="true"),
+    healthAllowed:granted.healthAllowed&&(activePilot?activePilot.stage==="wellness":env.GARMIN_WELLNESS_DISPLAY_REVIEWED==="true")};
   if(!access.activityAllowed&&!access.healthAllowed) return empty(true,state);
   // Extended history is independently gated until display/retention review.
   // It exposes only already stored, authorized summaries; never backfills.
@@ -333,7 +334,7 @@ export const contextData = context => run(context, async ({request,env}) => {
     pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
-  requireOAuthPilot(env);
+  requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   if(!conn) throw new PublicError("Connect Garmin first",401);
