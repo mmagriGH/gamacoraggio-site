@@ -1,6 +1,6 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
-import {PublicError,json,handleError,seal,unseal,currentSeconds} from "../../functions/_lib/garmin-core.js";
+import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256} from "../../functions/_lib/garmin-core.js";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
 function ipv4(value) {
@@ -68,11 +68,36 @@ function permissions(env) {
   if(!/^[A-Z0-9_]{1,80}$/.test(activity||"")||! /^(?:[A-Z0-9_]{1,80})$/.test(health||"")||activity===health) return null;
   return {activities:activity,dailies:health,sleeps:health,...(configuredHRVMapping(env)?{normalizedHRV:health}:{})};
 }
+// Network-only authentication remains a bounded single-account preview
+// candidate. A pilot limits impact; it does not authenticate the sender.
+function pilotSettings(env,now=currentSeconds()) {
+  if(env.GARMIN_AUTH_MODE!=="source_network_only"&&env.GARMIN_PILOT_STAGE===undefined) return null;
+  const stage=env.GARMIN_PILOT_STAGE, digest=env.GARMIN_PILOT_ACCOUNT_SHA256;
+  const expires=Number(env.GARMIN_PILOT_EXPIRES_AT);
+  if(!["controls","activities","wellness"].includes(stage)||
+    !/^[a-f0-9]{64}$/.test(digest||"")||
+    !Number.isSafeInteger(expires)||expires<=now||expires-now>86400||
+    env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="preview") return null;
+  return {stage,digest,expires};
+}
+async function checkPilot(payload,env) {
+  if(env.GARMIN_AUTH_MODE!=="source_network_only"&&env.GARMIN_PILOT_STAGE===undefined) return;
+  const pilot=pilotSettings(env);
+  if(!pilot) throw new PublicError("Pilot unavailable",503);
+  const events=validate(payload,configuredHRVMapping(env));
+  if(!events.controls.length&&!events.data.length) throw new PublicError("Empty pilot delivery",422);
+  for(const event of [...events.controls,...events.data]) {
+    const digest=Array.from(await sha256(event.id),b=>b.toString(16).padStart(2,"0")).join("");
+    if(digest!==pilot.digest) throw new PublicError("Outside pilot account",403);
+  }
+  if(events.data.some(e=>pilot.stage==="controls"||
+    (pilot.stage==="activities"&&e.kind!=="activities"))) throw new PublicError("Outside pilot stage",422);
+}
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
   const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
     ["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)&&!!sourceSettings(env);
-  if(!auth||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
+  if(!auth||((env.GARMIN_AUTH_MODE==="source_network_only"||env.GARMIN_PILOT_STAGE!==undefined)&&!pilotSettings(env))||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
     env.GARMIN_INGRESS_REVIEWED!=="true"||env.GARMIN_COMPLIANCE_REVIEWED!=="true"||
     env.GARMIN_PROCESSOR_REVIEWED!=="true"||!permissions(env)||!env.GARMIN_DB||
     !env.GARMIN_DELIVERY_QUEUE||! /^[A-Za-z0-9_-]{43}$/.test(env.GARMIN_QUEUE_KEY_B64||"")||
@@ -121,7 +146,9 @@ export default {
       try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
       if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)||!Object.keys(parsed).length||
         Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
-      // Do not normalize records or write user data before acknowledgement.
+      // In the restricted pilot reject out-of-scope data before queue retention.
+      await checkPilot(parsed,env);
+      // Do not write user data before acknowledgement.
       // Encrypt the message independently of OAuth keys and await durable receipt.
       const envelope=JSON.stringify({receivedAt,payload:parsed});
       if(new TextEncoder().encode(envelope).byteLength>MAX_BODY+128) throw new PublicError("Payload too large",413);
@@ -140,6 +167,7 @@ export default {
         // Do not automatically replay old or unversioned envelopes. Expired
         // control events also require operator review, not silent acknowledgement.
         if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
+        await checkPilot(body.payload,env);
         const events=validate(body.payload,configuredHRVMapping(env));
         await ingest(env.GARMIN_DB,events,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");
         message.ack();

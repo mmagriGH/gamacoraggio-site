@@ -18,3 +18,7 @@ Copy wrangler.production.example.jsonc to an ignored local file, replace the pla
 6. Validate Release build, migration, physical devices and rollback before public rollout.
 
 No live endpoint registration, real data processing, production merge, key transfer or public routing is authorized by this document.
+
+## Bounded preview pilot
+
+Network-only transport cannot become ready outside preview or without a single-account SHA-256 allowlist and a pilot expiration no more than 24 hours ahead. Configure `GARMIN_DEPLOYMENT_ENVIRONMENT=preview`, `GARMIN_PILOT_ACCOUNT_SHA256`, `GARMIN_PILOT_EXPIRES_AT` (Unix seconds), and `GARMIN_PILOT_STAGE` (controls, activities, wellness). Keep the digest in a secret, never source control. The consumer rechecks the scope before storage; do not replay dead letters automatically. Scope rejection is a non-success response; do not release unsupported subscriptions. Pause and drain the queue before reducing scope or expiration. All original review gates remain required. The pilot limits impact but does not establish authentication or legal approval. Same-zone Worker subrequests can bypass target WAF rules; review all same-zone callers and independently test ingress before accepting data. Do not use network-only mode for public production. 

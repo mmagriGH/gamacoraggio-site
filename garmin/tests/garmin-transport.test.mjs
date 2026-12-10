@@ -142,14 +142,55 @@ test("network-only mode is explicit, independently gated and never a header-mode
   assert.equal(transportState(candidate),"not_configured");
   assert.equal((await transport.fetch(request(),candidate)).status,401);
   const reviewed={...candidate,GARMIN_NETWORK_ONLY_REVIEWED:"true"};
-  assert.equal(transportState(reviewed),"ready");
-  const req=request();
+  assert.equal(transportState(reviewed),"not_configured");
+  const pilot={...reviewed,...await pilotEnv("activities")};
+  assert.equal(transportState(pilot),"ready");
+  const req=request({payload:pilotActivity});
   req.headers.delete("fixture-client-id");
-  assert.equal((await transport.fetch(req,reviewed)).status,200);
+  assert.equal((await transport.fetch(req,pilot)).status,200);
   assert.equal(sent,1);
   assert.equal((await transport.fetch(request({headers:{"CF-Connecting-IP":"203.0.113.4"}}),reviewed)).status,401);
   assert.equal((await transport.fetch(request({headers:{"CF-Worker":"fixture.invalid"}}),reviewed)).status,401);
   assert.equal((await transport.fetch(request({cf:null}),reviewed)).status,401);
   assert.equal((await transport.fetch(request(),{...reviewed,GARMIN_AUTH_MODE:"source_network"})).status,401);
   assert.equal(sent,1);
+});
+
+const pilotActivity={activities:[{userId:"fixture_user",summaryId:"fixture_record",
+  startTimeInSeconds:1796850000,durationInSeconds:60,activityType:"RUNNING"}]};
+async function pilotEnv(stage) {
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode("fixture_user")));
+  return {GARMIN_DEPLOYMENT_ENVIRONMENT:"preview",GARMIN_PILOT_STAGE:stage,
+    GARMIN_PILOT_ACCOUNT_SHA256:Array.from(digest,b=>b.toString(16).padStart(2,"0")).join(""),
+    GARMIN_PILOT_EXPIRES_AT:String(Math.floor(Date.now()/1000)+3600)};
+}
+test("network-only pilot limits account and categories before retaining any payload",async()=>{
+  let sent=0;
+  const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",
+    ...await pilotEnv("controls"),GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
+  assert.equal(transportState(e),"ready");
+  assert.equal((await transport.fetch(request({payload:pilotActivity}),e)).status,422);
+  const control={userPermissionsChange:[{userId:"fixture_user",permissions:[]}]};
+  assert.equal((await transport.fetch(request({payload:control}),e)).status,200);
+  const activity={...e,GARMIN_PILOT_STAGE:"activities"};
+  assert.equal((await transport.fetch(request({payload:pilotActivity}),activity)).status,200);
+  const foreign={activities:[{...pilotActivity.activities[0],userId:"other_fixture"}]};
+  assert.equal((await transport.fetch(request({payload:foreign}),activity)).status,403);
+  const mixed={...pilotActivity,...foreign,activities:[...pilotActivity.activities,...foreign.activities]};
+  assert.equal((await transport.fetch(request({payload:mixed}),activity)).status,403);
+  assert.equal((await transport.fetch(request({payload:{sleeps:[{userId:"fixture_user",calendarDate:"2026-12-09",durationInSeconds:25000}]}}),activity)).status,422);
+  assert.equal(sent,2);
+  for(const change of [{GARMIN_DEPLOYMENT_ENVIRONMENT:"production"},{GARMIN_PILOT_EXPIRES_AT:"1"},
+    {GARMIN_PILOT_ACCOUNT_SHA256:"bad"},{GARMIN_PILOT_STAGE:"all"},{GARMIN_PILOT_EXPIRES_AT:String(Math.floor(Date.now()/1000)+86401)}]) {
+    assert.equal(transportState({...activity,...change}),"not_configured");
+    assert.equal((await transport.fetch(request({payload:pilotActivity}),{...activity,...change})).status,503);
+  }
+});
+test("queued pilot delivery is rechecked against current scope before database access",async()=>{
+  const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",...await pilotEnv("controls")};
+  const sealed=await seal({GARMIN_ENCRYPTION_KEY_B64:key},JSON.stringify({receivedAt:Math.floor(Date.now()/1000),payload:pilotActivity}));
+  let ack=0,retry=0,dbAccess=0;
+  const db={prepare(){dbAccess++;throw Error("unexpected DB access");}};
+  await transport.queue({messages:[{body:{version:2,sealed},ack(){ack++;},retry(){retry++;}}]},{...e,GARMIN_DB:db});
+  assert.equal(dbAccess,0);assert.equal(ack,0);assert.equal(retry,1);
 });
