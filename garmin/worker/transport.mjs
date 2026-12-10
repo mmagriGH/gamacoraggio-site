@@ -132,7 +132,29 @@ async function readBounded(request,maxBytes=MAX_BODY) {
     return body;
   } finally {reader.releaseLock();}
 }
+// Explicitly reviewed storage retention, independent of display window and
+// ingress readiness. Deletion remains possible while ingestion is disabled.
+// Do not infer approval from the examples or from the presence of a cron.
+export async function pruneExpiredGarminRecords(env,now=currentSeconds()) {
+  if(env.GARMIN_RETENTION_REVIEWED!=="true") return {enabled:false};
+  if(!env.GARMIN_DB||!Number.isSafeInteger(now)||now<=0||
+    !/^(?:[1-9]|[12][0-9]|30)$/.test(env.GARMIN_RETENTION_DAYS||""))
+    throw new PublicError("Garmin retention configuration is invalid",503);
+  const cutoff=now-Number(env.GARMIN_RETENTION_DAYS)*86400;
+  const day=new Date(cutoff*1000).toISOString().slice(0,10);
+  const results=await env.GARMIN_DB.batch([
+    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE expires_at<=?").bind(now),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE started_at<? OR received_at<?").bind(cutoff,cutoff),
+    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE observed_date<? OR received_at<?").bind(day,cutoff)
+  ]);
+  if(results.some(r=>r.success===false)) throw new Error("Garmin retention cleanup failed");
+  return {enabled:true};
+}
+
 export default {
+  async scheduled(_controller,env) {
+    await pruneExpiredGarminRecords(env);
+  },
   async fetch(request,env) {
     try {
       const url=new URL(request.url);
