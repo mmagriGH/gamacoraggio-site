@@ -5,7 +5,7 @@ import {readFileSync} from "node:fs";
 import {webcrypto} from "node:crypto";
 import {validAccessToken,seal,unseal,deviceHash} from "../../functions/_lib/garmin-core.js";
 import worker,{readiness,hasPermission,ingest,validate} from "../worker/index.mjs";
-import {displayScopes,contextData,disconnect,callback,verifyAuthorization} from "../../functions/_lib/garmin-handlers.js";
+import {displayScopes,contextData,disconnect,callback,verifyAuthorization,status} from "../../functions/_lib/garmin-handlers.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
 const token="synthetic_"+"a".repeat(48);
@@ -240,7 +240,7 @@ async function authorizedFixture(t) {
   const request=new Request("https://fixture.invalid/context",{headers:{Authorization:"Bearer "+token}});
   const hash=await deviceHash(request);
   f.sql.prepare("UPDATE garmin_connections SET device_hash=?,access_expires_at=?").run(hash,Math.floor(Date.now()/1000)+3600);
-  const env={...f.env,GARMIN_INTEGRATION_ENABLED:"true",GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}};
+  const env={...f.env,GARMIN_INTEGRATION_ENABLED:"true",GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_ACTIVITY_DISPLAY_REVIEWED:"true",GARMIN_WELLNESS_DISPLAY_REVIEWED:"true",GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}};
   return {...f,env,request,hash};
 }
 test("context suppresses disabled delivery and separates authorized categories",async t=>{
@@ -467,4 +467,31 @@ test("permission quarantine cannot erase a newer account snapshot during the ato
   assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
   assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,grant);
   assert.equal(f.count("garmin_activities"),1);
+});
+
+test("expired preview scope preserves the stored connection and renewal restores status without reconnect",async t=>{
+  const f=await authorizedFixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(id))),b=>b.toString(16).padStart(2,"0")).join("");
+  const pilot={...f.env,GARMIN_REDIRECT_URI:"https://feature-endurostrength-2-gar.gamacoraggio-site.pages.dev/endurostrength/oauth/garmin/callback",
+    GARMIN_DEPLOYMENT_ENVIRONMENT:"preview",GARMIN_PILOT_STAGE:"activities",GARMIN_PILOT_ACCOUNT_SHA256:digest,GARMIN_PILOT_EXPIRES_AT:String(now-1)};
+  assert.equal((await status({request:f.request,env:pilot})).status,503);
+  assert.equal(f.count("garmin_connections"),1);
+  const renewed={...pilot,GARMIN_PILOT_EXPIRES_AT:String(now+3600)};
+  const response=await status({request:f.request,env:renewed});
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).connected,true);
+  assert.equal(f.count("garmin_connections"),1);
+  assert.equal((await status({request:f.request,env:{...renewed,GARMIN_PILOT_ACCOUNT_SHA256:"0".repeat(64)}})).status,403);
+  assert.equal(f.count("garmin_connections"),1);
+});
+test("unreviewed production OAuth and category access remain closed",async t=>{
+  const f=await authorizedFixture(t);
+  assert.equal((await status({request:f.request,env:{...f.env,GARMIN_PRODUCTION_OAUTH_REVIEWED:"false"}})).status,503);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  const result=await contextData({request:f.request,env:{...f.env,GARMIN_ACTIVITY_DISPLAY_REVIEWED:"false",GARMIN_WELLNESS_DISPLAY_REVIEWED:"false"}});
+  assert.equal(result.status,200);
+  const body=await result.json();
+  assert.deepEqual(body.access,{activityAllowed:false,healthAllowed:false});
+  assert.equal(body.activities.length,0);
 });

@@ -310,7 +310,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   const retention=retentionPolicy(env,now);
   const historyDays=Math.min(extended?30:7,retention?.days??30);
   const from=now-historyDays*86400;
-  const dayFrom=new Date((now-Math.min(extended?30:7,retention?.days??30)*86400)*1000).toISOString().slice(0,10);
+  const dayFrom=new Date((now-(retention?.days??30)*86400)*1000).toISOString().slice(0,10);
   const receiptClause=retention?" AND received_at>=?":"";
   const receiptArgs=retention?[retention.cutoff]:[];
   const dayTo=new Date((now+86400)*1000).toISOString().slice(0,10);
