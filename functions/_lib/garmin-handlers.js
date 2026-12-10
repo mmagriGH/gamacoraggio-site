@@ -75,6 +75,33 @@ export const status = context => run(context, async ({request,env}) => {
   const conn=await connected(env,hash);
   return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null});
 });
+// Explicit diagnostic: verify the existing token against Garmin without
+// initiating OAuth, refreshing credentials or adding local permissions.
+// Do not return the account ID, token, or raw upstream permission response.
+export const verifyAuthorization = context => run(context, async ({request,env}) => {
+  const hash=await deviceHash(request);
+  const conn=await connected(env,hash);
+  if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
+  if(conn.access_expires_at<=currentSeconds()) return json({state:"refresh_required",activityGranted:false,healthGranted:false});
+  const access=await unseal(env,conn.access_ciphertext);
+  const identity=await garminAuthorized(GARMIN_USER_ID,access);
+  if(identity?.userId!==conn.garmin_user_id) throw new PublicError("Garmin account identity does not match the stored connection",409);
+  const response=await garminAuthorized(GARMIN_PERMISSIONS,access);
+  const list=Array.isArray(response)?response:response?.permissions;
+  if(!Array.isArray(list)||list.length>100||!list.every(x=>typeof x==="string"&&/^[A-Z0-9_]{1,80}$/.test(x))) throw new PublicError("Garmin returned invalid permissions",502);
+  const fresh=normalizedPermissions(list);
+  const current=await connected(env,hash);
+  if(!current||current.garmin_user_id!==conn.garmin_user_id||current.updated_at!==conn.updated_at||
+    current.access_ciphertext!==conn.access_ciphertext||current.refresh_ciphertext!==conn.refresh_ciphertext||
+    current.access_expires_at!==conn.access_expires_at||current.permissions_json!==conn.permissions_json)
+    throw new PublicError("Garmin connection changed during verification; check again",409);
+  const stored=storedPermissions(conn.permissions_json);
+  const same=JSON.stringify(fresh)===JSON.stringify(stored);
+  return json({state:same?"verified":"permissions_changed",
+    activityGranted:fresh.includes(env.GARMIN_ACTIVITY_PERMISSION),
+    healthGranted:fresh.includes(env.GARMIN_HEALTH_PERMISSION),
+    checkedAt:currentSeconds()});
+});
 export const disconnect = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
