@@ -11,3 +11,7 @@ node_modules/
 
 # Local Worker deployment config; no secrets in version control.
 garmin/worker/wrangler.preview.local.jsonc
+
+# Production provisioning writes only local configuration, never credentials.
+garmin/worker/wrangler.production.local.jsonc
+garmin/worker/.production-build/
