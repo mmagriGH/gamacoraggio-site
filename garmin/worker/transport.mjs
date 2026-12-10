@@ -96,6 +96,10 @@ async function checkPilot(payload,env) {
 }
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
+  if(env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production"&&
+    (env.GARMIN_PRODUCTION_INGRESS_REVIEWED!=="true"||
+      !["bearer","source_network"].includes(env.GARMIN_AUTH_MODE)||
+      env.GARMIN_PILOT_STAGE!==undefined)) return "not_configured";
   const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
     ["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)&&!!sourceSettings(env);
   if(!auth||((env.GARMIN_AUTH_MODE==="source_network_only"||env.GARMIN_PILOT_STAGE!==undefined)&&!pilotSettings(env))||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
