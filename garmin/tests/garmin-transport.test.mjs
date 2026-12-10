@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {webcrypto} from "node:crypto";
-import transport,{parseNetworks,matchesNetworks,transportState} from "../worker/transport.mjs";
+import transport,{parseNetworks,matchesNetworks,transportState,pruneExpiredGarminRecords} from "../worker/transport.mjs";
 import {normalizedPermissions} from "../../functions/_lib/garmin-handlers.js";
 import {unseal,seal} from "../../functions/_lib/garmin-core.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
@@ -224,4 +224,24 @@ test("large daily pilot cannot bypass account, stage, event count or input limit
   const small={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52};
   assert.equal((await transport.fetch(request({payload:{dailies:Array.from({length:101},()=>small)}}),e)).status,413);
   assert.equal(sent,0);
+});
+
+test("scheduled retention is opt-in, validates its duration and deletes real rows by cutoff",async()=>{
+  let writes=0;
+  const db={prepare(sql){return {bind(...args){return {sql,args};}};},
+    async batch(statements){writes++; assert.equal(statements.length,3);
+      assert.match(statements[0].sql,/DELETE FROM garmin_oauth_flows/);
+      assert.match(statements[1].sql,/DELETE FROM garmin_activities/);
+      assert.match(statements[2].sql,/DELETE FROM garmin_health/);
+      assert.deepEqual(statements[0].args,[1700000000]);
+      assert.deepEqual(statements[1].args,[1700000000-7*86400,1700000000-7*86400]);
+      assert.deepEqual(statements[2].args,[new Date((1700000000-7*86400)*1000).toISOString().slice(0,10),1700000000-7*86400]);
+      return statements.map(()=>({success:true}));}};
+  assert.deepEqual(await pruneExpiredGarminRecords({GARMIN_DB:db},1700000000),{enabled:false});
+  assert.equal(writes,0);
+  for(const days of ["0","31","NaN","7.5",""])
+    await assert.rejects(pruneExpiredGarminRecords({GARMIN_DB:db,GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:days},1700000000),e=>e.status===503);
+  assert.equal(writes,0);
+  assert.deepEqual(await pruneExpiredGarminRecords({GARMIN_DB:db,GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"7"},1700000000),{enabled:true});
+  assert.equal(writes,1);
 });
