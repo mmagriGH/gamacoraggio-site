@@ -113,11 +113,16 @@ export function transportState(env) {
 }
 const queueCrypto=env=>({GARMIN_ENCRYPTION_KEY_B64:env.GARMIN_QUEUE_KEY_B64});
 // Separate ingress and queue limits. Daily-only deliveries can contain large
-// unused measurement arrays. Permit a bounded larger request only in the
-// single-account wellness pilot; retain only the validated normalized fields.
+// unused measurement arrays. Permit a bounded larger request in the
+// single-account wellness pilot or independently reviewed production daily
+// transport; retain only the validated normalized fields.
 const MAX_BODY=80*1024;
 const MAX_DAILY_BODY=2*1024*1024;
 const dailyPilot=env=>pilotSettings(env)?.stage==="wellness";
+const productionDaily=env=>env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production" &&
+  env.GARMIN_PRODUCTION_DAILY_PAYLOAD_REVIEWED==="true" &&
+  transportState(env)==="ready";
+const allowDailyProjection=env=>dailyPilot(env)||productionDaily(env);
 async function readBounded(request,maxBytes=MAX_BODY) {
   if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type")||"")) throw new PublicError("JSON required",415);
   const len=request.headers.get("content-length");
@@ -182,7 +187,7 @@ export default {
       await verifySource(request,env);
       if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
       let body;
-      const allowLargeDaily=dailyPilot(env);
+      const allowLargeDaily=allowDailyProjection(env);
       try {body=await readBounded(request,allowLargeDaily?MAX_DAILY_BODY:MAX_BODY);} catch(e) {if(e instanceof PublicError) throw e; throw new PublicError("Invalid request body",400);}
       let parsed;
       try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
@@ -196,8 +201,12 @@ export default {
       // malformed events. The original payload is never persisted for dailies.
       const events=await checkPilot(parsed,env);
       if(allowLargeDaily&&dailyOnly) {
-        if(!events) throw new PublicError("Pilot unavailable",503);
-        parsed={dailies:events.data.map(({id,item})=>({
+        // Production has no single-account pilot allowlist. Validate the
+        // entire daily-only delivery before projection; consumer still
+        // performs account and permission checks on each normalized event.
+        const dailyEvents=events??(productionDaily(env)?validate(parsed,configuredHRVMapping(env)):null);
+        if(!dailyEvents) throw new PublicError("Daily projection unavailable",503);
+        parsed={dailies:dailyEvents.data.map(({id,item})=>({
           userId:id,calendarDate:item.day,restingHeartRateInBeatsPerMinute:item.resting
         }))};
       }

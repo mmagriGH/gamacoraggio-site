@@ -268,3 +268,28 @@ test("production ingress requires independent storage and queue retention review
     assert.equal(transportState({...reviewed,[gate]:"false"}),"not_configured");
   assert.equal(transportState({...reviewed,GARMIN_RETENTION_DAYS:"31"}),"not_configured");
 });
+
+
+test("production daily projection requires explicit review and minimizes multi-account deliveries",async()=>{
+  let sent;
+  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",
+    GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
+  const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,
+    unusedFixture:"x".repeat(180*1024)};
+  const payload={dailies:[daily,{...daily,userId:"another_fixture"}]};
+  assert.equal((await transport.fetch(request({payload}),reviewed)).status,413);
+  assert.equal(sent,undefined);
+  const e={...reviewed,GARMIN_PRODUCTION_DAILY_PAYLOAD_REVIEWED:"true"};
+  assert.equal((await transport.fetch(request({payload}),e)).status,200);
+  const envelope=JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed));
+  assert.deepEqual(envelope.payload,{dailies:[
+    {userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52},
+    {userId:"another_fixture",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52}
+  ]});
+  assert.ok(JSON.stringify(sent).length<2048);
+  sent=undefined;
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily,{...daily,calendarDate:"invalid"}]}}),e)).status,422);
+  assert.equal((await transport.fetch(request({payload:{...payload,activities:body.activities}}),e)).status,413);
+  assert.equal(sent,undefined);
+});
