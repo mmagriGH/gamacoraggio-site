@@ -409,7 +409,7 @@ test("reviewed HRV adapter maps only the configured average through the queue an
   assert.equal(f.count("garmin_health"),0);
 });
 
-test("authorization check verifies upstream identity and permissions without exposing credentials or changing grants",async t=>{
+test("authorization check preserves matching grants and quarantines changed permissions",async t=>{
   const f=await authorizedFixture(t), original=globalThis.fetch;
   t.after(()=>{globalThis.fetch=original;});
   const row=()=>f.sql.prepare("SELECT * FROM garmin_connections").get();
@@ -422,10 +422,18 @@ test("authorization check verifies upstream identity and permissions without exp
   assert.equal(body.state,"verified");assert.equal(body.activityGranted,true);assert.equal(body.healthGranted,true);
   assert.deepEqual(Object.keys(body).sort(),["activityGranted","checkedAt","healthGranted","state"]);
   assert.equal(calls,2);assert.deepEqual(row(),before);
+  await send(f.env,{activities:[activity],dailies:[{userId:id,calendarDate:"2026-01-01",restingHeartRateInBeatsPerMinute:50}]});
+  assert.equal(f.count("garmin_activities"),1);assert.equal(f.count("garmin_health"),1);
   globalThis.fetch=async url=>Response.json(url.endsWith("/id")?{userId:id}:["FIXTURE_ACTIVITY"]);
   const changed=await (await verifyAuthorization({request:f.request,env:f.env})).json();
   assert.equal(changed.state,"permissions_changed");assert.equal(changed.healthGranted,false);
-  assert.deepEqual(row(),before);
+  assert.equal(changed.activityGranted,false);
+  assert.equal(row().permissions_json,"[]");assert.equal(row().access_ciphertext,before.access_ciphertext);
+  assert.equal(f.count("garmin_activities"),0);assert.equal(f.count("garmin_health"),0);
+  assert.equal((await (await send(f.env,{activities:[activity]})).json()).ignored,1);
+  globalThis.fetch=async url=>Response.json(url.endsWith("/id")?{userId:id}:JSON.parse(grant));
+  assert.equal((await (await verifyAuthorization({request:f.request,env:f.env})).json()).activityGranted,false);
+  assert.equal(row().permissions_json,"[]");
 });
 test("authorization check fails closed for expired token, upstream rejection or concurrent consent change",async t=>{
   const f=await authorizedFixture(t), original=globalThis.fetch;
@@ -444,4 +452,19 @@ test("authorization check fails closed for expired token, upstream rejection or 
   };
   assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
   assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+});
+
+test("permission quarantine cannot erase a newer account snapshot during the atomic write",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  await send(f.env,{activities:[activity]});
+  const db=f.env.GARMIN_DB, batch=db.batch.bind(db);
+  db.batch=async statements=>{
+    f.sql.prepare("UPDATE garmin_connections SET updated_at=updated_at+1").run();
+    return batch(statements);
+  };
+  globalThis.fetch=async url=>Response.json(url.endsWith("/id")?{userId:id}:[]);
+  assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,grant);
+  assert.equal(f.count("garmin_activities"),1);
 });

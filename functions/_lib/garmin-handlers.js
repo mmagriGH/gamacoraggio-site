@@ -75,14 +75,22 @@ export const status = context => run(context, async ({request,env}) => {
   const conn=await connected(env,hash);
   return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null});
 });
-// Explicit diagnostic: verify the existing token against Garmin without
-// initiating OAuth, refreshing credentials or adding local permissions.
+// Verify the existing token without initiating OAuth or refreshing credentials.
+// An observed permission discrepancy quarantines the account; never add grants.
 // Do not return the account ID, token, or raw upstream permission response.
 export const verifyAuthorization = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
   if(conn.access_expires_at<=currentSeconds()) return json({state:"refresh_required",activityGranted:false,healthGranted:false});
+  const id=conn.garmin_user_id;
+  const columns="device_hash,updated_at,permissions_json,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at";
+  const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT "+columns+" FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(id).all()).results||[];
+  const values=row=>[row.device_hash,row.updated_at,row.permissions_json,row.access_ciphertext,row.refresh_ciphertext,row.access_expires_at,row.refresh_expires_at];
+  const before=await snapshot();
+  if(!before.some(row=>JSON.stringify(values(row))===JSON.stringify(values(conn))))
+    throw new PublicError("Garmin connection changed during verification; check again",409);
+  const expected=JSON.stringify(before.map(values));
   const access=await unseal(env,conn.access_ciphertext);
   const identity=await garminAuthorized(GARMIN_USER_ID,access);
   if(identity?.userId!==conn.garmin_user_id) throw new PublicError("Garmin account identity does not match the stored connection",409);
@@ -95,9 +103,27 @@ export const verifyAuthorization = context => run(context, async ({request,env})
     current.access_ciphertext!==conn.access_ciphertext||current.refresh_ciphertext!==conn.refresh_ciphertext||
     current.access_expires_at!==conn.access_expires_at||current.permissions_json!==conn.permissions_json)
     throw new PublicError("Garmin connection changed during verification; check again",409);
-  const stored=storedPermissions(conn.permissions_json);
-  const same=JSON.stringify(fresh)===JSON.stringify(stored);
-  return json({state:same?"verified":"permissions_changed",
+  const after=await snapshot();
+  if(JSON.stringify(after.map(values))!==expected)
+    throw new PublicError("Garmin connection changed during verification; check again",409);
+  const same=before.every(row=>JSON.stringify(fresh)===JSON.stringify(storedPermissions(row.permissions_json)));
+  if(!same) {
+    // Conservative account-wide withdrawal: only explicit reauthorization can
+    // restore grants. All deletes and the grant change share an atomic snapshot
+    // guard, so an older verification cannot erase a newer connection.
+    const guard=" AND (SELECT COALESCE(json_group_array(json_array("+columns+")),'[]') FROM (SELECT "+columns+" FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))=?";
+    const result=await env.GARMIN_DB.batch([
+      env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)"+guard).bind(id,id,expected),
+      env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?"+guard).bind(id,id,expected),
+      env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,id,expected),
+      env.GARMIN_DB.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?"+guard).bind(id,id,expected)
+    ]);
+    const last=result[result.length-1];
+    if(Number(last?.meta?.changes??last?.changes)!==before.length)
+      throw new PublicError("Garmin connection changed during verification; check again",409);
+    return json({state:"permissions_changed",activityGranted:false,healthGranted:false,checkedAt:currentSeconds()});
+  }
+  return json({state:"verified",
     activityGranted:fresh.includes(env.GARMIN_ACTIVITY_PERMISSION),
     healthGranted:fresh.includes(env.GARMIN_HEALTH_PERMISSION),
     checkedAt:currentSeconds()});
