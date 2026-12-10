@@ -2,7 +2,7 @@ import {
   callbackURL, GARMIN_AUTHORIZE, GARMIN_USER_ID, GARMIN_PERMISSIONS, GARMIN_REVOKE,
   currentSeconds, PublicError, json, html, handleError, requireReady, randomSecret,
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
-  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber
+  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount
 } from "./garmin-core.js";
 
 const run = async (context, handler, asHtml = false) => {
@@ -23,7 +23,10 @@ function storedPermissions(value) {
   try { return normalizedPermissions(JSON.parse(value)); } catch { return []; }
 }
 export const start = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const hash=await deviceHash(request);
+  const existing=await connected(env,hash);
+  if(existing) await requireOAuthPilotAccount(env,existing.garmin_user_id);
   await deleteExpiredFlows(env);
   const state=randomSecret();
   const verifier=randomSecret(64);
@@ -37,6 +40,7 @@ export const start = context => run(context, async ({request,env}) => {
   return json({authorizationURL:url.toString(),expiresIn:600});
 });
 export const callback = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const args=new URL(request.url).searchParams;
   const state=args.get("state") || "";
   if(!/^[A-Za-z0-9_-]{43}$/.test(state)) throw new PublicError("Invalid authorization state",400);
@@ -54,11 +58,13 @@ export const callback = context => run(context, async ({request,env}) => {
   });
   const identity=await garminAuthorized(GARMIN_USER_ID,token.access_token);
   if(typeof identity.userId!=="string" || identity.userId.length>128) throw new PublicError("Garmin did not return a valid user identifier",502);
+  await requireOAuthPilotAccount(env,identity.userId);
   const permissions=await garminAuthorized(GARMIN_PERMISSIONS,token.access_token);
   const previous=await connected(env,flow.device_hash);
   if(previous && previous.garmin_user_id!==identity.userId) {
     throw new PublicError("Disconnect the previous Garmin account before linking a different one",409);
   }
+  await requireOAuthPilotAccount(env,identity.userId);
   const now=currentSeconds();
   const saved=await env.GARMIN_DB.prepare(
     "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?) "+
@@ -71,17 +77,21 @@ export const callback = context => run(context, async ({request,env}) => {
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
+  if(conn) await requireOAuthPilotAccount(env,conn.garmin_user_id);
   return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null,authorizationNeedsVerification:!!conn&&conn.access_expires_at<=currentSeconds()});
 });
 // Verify the existing token, renewing through the protected refresh boundary when expired.
 // An observed permission discrepancy quarantines the account; never add grants.
 // Do not return the account ID, token, or raw upstream permission response.
 export const verifyAuthorization = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const hash=await deviceHash(request);
   let conn=await connected(env,hash);
   if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
+  await requireOAuthPilotAccount(env,conn.garmin_user_id);
   if(conn.access_expires_at===-1) throw new PublicError("Garmin refresh is pending or interrupted; check again",409);
   if(conn.access_expires_at<=currentSeconds()) {
     if(!conn.refresh_ciphertext||(conn.refresh_expires_at&&conn.refresh_expires_at<=currentSeconds()))
@@ -115,6 +125,7 @@ export const verifyAuthorization = context => run(context, async ({request,env})
     current.access_expires_at!==conn.access_expires_at||current.permissions_json!==conn.permissions_json)
     throw new PublicError("Garmin connection changed during verification; check again",409);
   const after=await snapshot();
+  await requireOAuthPilotAccount(env,id);
   if(JSON.stringify(after.map(values))!==expected)
     throw new PublicError("Garmin connection changed during verification; check again",409);
   const same=before.every(row=>JSON.stringify(fresh)===JSON.stringify(storedPermissions(row.permissions_json)));
@@ -264,12 +275,14 @@ export function displayScopes(rows,env) {
   };
 }
 export const contextData = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
   const none={activityAllowed:false,healthAllowed:false};
   const empty=(connected,ingestionState)=>json({connected,activities:[],health:[],guidance:null,
     delivery:null,access:none,ingestionState});
   if(!conn) return empty(false,"not_configured");
+  await requireOAuthPilotAccount(env,conn.garmin_user_id);
   const state=await ingestionState(env);
   if(state!=="ready") return empty(true,state);
   const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(conn.garmin_user_id).all()).results||[];
@@ -298,6 +311,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   ]);
   // Suppress results if consent/linkage changed while the queries ran.
   const after=await snapshot();
+  await requireOAuthPilotAccount(env,conn.garmin_user_id);
   if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state});
