@@ -5,7 +5,7 @@ import {readFileSync} from "node:fs";
 import {webcrypto} from "node:crypto";
 import {validAccessToken,seal,unseal,deviceHash} from "../../functions/_lib/garmin-core.js";
 import worker,{readiness,hasPermission,ingest,validate} from "../worker/index.mjs";
-import {displayScopes,contextData,disconnect,callback} from "../../functions/_lib/garmin-handlers.js";
+import {displayScopes,contextData,disconnect,callback,verifyAuthorization} from "../../functions/_lib/garmin-handlers.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
 
 const token="synthetic_"+"a".repeat(48);
@@ -407,4 +407,41 @@ test("reviewed HRV adapter maps only the configured average through the queue an
   await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id}]}),scopes);
   await transport.queue({messages:[message]},reviewed);
   assert.equal(f.count("garmin_health"),0);
+});
+
+test("authorization check verifies upstream identity and permissions without exposing credentials or changing grants",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  const row=()=>f.sql.prepare("SELECT * FROM garmin_connections").get();
+  const before=row();
+  let calls=0;
+  globalThis.fetch=async url=>{calls++;return Response.json(url.endsWith("/id")?{userId:id}:JSON.parse(grant));};
+  const result=await verifyAuthorization({request:f.request,env:f.env});
+  assert.equal(result.status,200);
+  const body=await result.json();
+  assert.equal(body.state,"verified");assert.equal(body.activityGranted,true);assert.equal(body.healthGranted,true);
+  assert.deepEqual(Object.keys(body).sort(),["activityGranted","checkedAt","healthGranted","state"]);
+  assert.equal(calls,2);assert.deepEqual(row(),before);
+  globalThis.fetch=async url=>Response.json(url.endsWith("/id")?{userId:id}:["FIXTURE_ACTIVITY"]);
+  const changed=await (await verifyAuthorization({request:f.request,env:f.env})).json();
+  assert.equal(changed.state,"permissions_changed");assert.equal(changed.healthGranted,false);
+  assert.deepEqual(row(),before);
+});
+test("authorization check fails closed for expired token, upstream rejection or concurrent consent change",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  globalThis.fetch=async()=>{throw Error("unexpected upstream call");};
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=1").run();
+  assert.equal((await (await verifyAuthorization({request:f.request,env:f.env})).json()).state,"refresh_required");
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=?").run(Math.floor(Date.now()/1000)+3600);
+  globalThis.fetch=async()=>new Response("private upstream error",{status:401});
+  const rejected=await verifyAuthorization({request:f.request,env:f.env});
+  assert.equal(rejected.status,502);assert.match((await rejected.json()).error,/HTTP 401/);
+  globalThis.fetch=async url=>{
+    if(url.endsWith("/id"))return Response.json({userId:id});
+    f.sql.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=updated_at+1").run();
+    return Response.json(JSON.parse(grant));
+  };
+  assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
 });
