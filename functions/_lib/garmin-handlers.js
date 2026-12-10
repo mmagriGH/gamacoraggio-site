@@ -314,11 +314,14 @@ export const contextData = context => run(context, async ({request,env}) => {
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
   if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
-    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state});
+    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:extended?30:7});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
+  requireOAuthPilot(env);
   const hash=await deviceHash(request);
-  if(!await connected(env,hash)) throw new PublicError("Connect Garmin first",401);
+  const conn=await connected(env,hash);
+  if(!conn) throw new PublicError("Connect Garmin first",401);
+  await requireOAuthPilotAccount(env,conn.garmin_user_id);
   const body=await request.text();
   if(body.length>10000) throw new PublicError("Workout too large",413);
   let payload;try {payload=JSON.parse(body);}catch{throw new PublicError("Invalid workout",400);}
