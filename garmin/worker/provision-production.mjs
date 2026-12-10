@@ -33,17 +33,18 @@ export function disabledConfig(template,databaseID,accountID) {
   return config;
 }
 export function parseArguments(args) {
-  const out={apply:false,account:null,location:null};
+  const out={apply:false,account:null,location:null,confirmNewWorker:false};
   for(let i=0;i<args.length;i++){
     const arg=args[i];
     if(arg==="--apply"&&!out.apply) out.apply=true;
+    else if(arg==="--confirm-new-worker"&&!out.confirmNewWorker) out.confirmNewWorker=true;
     else if(arg==="--account"&&!out.account) out.account=args[++i];
     else if(arg==="--location"&&!out.location) out.location=args[++i];
     else throw Error("Usage: provision-production.mjs [--account ACCOUNT_ID] [--apply --location enam]");
   }
   if(out.account&&!/^[a-f0-9]{32}$/i.test(out.account)) throw Error("Invalid Cloudflare account ID");
   if(out.location&&!["wnam","enam","weur","eeur","apac","oc"].includes(out.location)) throw Error("Invalid D1 location hint");
-  if(out.apply&&(!out.account||!out.location)) throw Error("Apply requires explicit account ID and reviewed D1 location hint");
+  if(out.apply&&(!out.account||!out.location||!out.confirmNewWorker)) throw Error("Apply requires account ID, reviewed D1 location hint, and --confirm-new-worker after checking the dashboard");
   return out;
 }
 function run() {
@@ -80,6 +81,8 @@ function run() {
   }
   if(existsSync(resolve(root,local))||existing.some(x=>x.name===names.database)||
     [names.queue,names.dlq].some(name=>queues.includes(name))) throw Error("Existing production resources/config found; no automatic adoption or overwrite");
+  const suite=spawnSync("npm",["test"],{cwd:resolve(root,"garmin"),stdio:"inherit"});
+  if(suite.error||suite.status!==0) throw Error("Backend regression must pass before creating production resources");
   // Validate template before any cloud mutations.
   disabledConfig(readFileSync(resolve(root,example),"utf8"),"11111111-1111-4111-8111-111111111111",account);
   // An existing Worker must also be checked in the dashboard before apply;

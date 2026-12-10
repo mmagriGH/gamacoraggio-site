@@ -21,7 +21,8 @@ test("provisioning refuses a live, preview or invalid configuration",()=>{
   assert.throws(()=>disabledConfig(template,"00000000-0000-0000-0000-000000000000",account));
   assert.throws(()=>parseArguments(["--apply"]));
   assert.equal(parseArguments(["--account",account]).apply,false);
-  assert.equal(parseArguments(["--apply","--account",account,"--location","enam"]).apply,true);
+  assert.throws(()=>parseArguments(["--apply","--account",account,"--location","enam"]));
+  assert.equal(parseArguments(["--apply","--account",account,"--location","enam","--confirm-new-worker"]).apply,true);
 });
 
 
