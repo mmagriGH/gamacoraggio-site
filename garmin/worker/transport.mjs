@@ -92,6 +92,7 @@ async function checkPilot(payload,env) {
   }
   if(events.data.some(e=>pilot.stage==="controls"||
     (pilot.stage==="activities"&&e.kind!=="activities"))) throw new PublicError("Outside pilot stage",422);
+  return events;
 }
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
@@ -105,13 +106,16 @@ export function transportState(env) {
   return "ready";
 }
 const queueCrypto=env=>({GARMIN_ENCRYPTION_KEY_B64:env.GARMIN_QUEUE_KEY_B64});
-// Conservative initial budget leaves space for encryption/base64 and queue
-// metadata. Do not enable large-record subscriptions until tested separately.
+// Separate ingress and queue limits. Daily-only deliveries can contain large
+// unused measurement arrays. Permit a bounded larger request only in the
+// single-account wellness pilot; retain only the validated normalized fields.
 const MAX_BODY=80*1024;
-async function readBounded(request) {
+const MAX_DAILY_BODY=2*1024*1024;
+const dailyPilot=env=>pilotSettings(env)?.stage==="wellness";
+async function readBounded(request,maxBytes=MAX_BODY) {
   if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type")||"")) throw new PublicError("JSON required",415);
   const len=request.headers.get("content-length");
-  if(len!==null&&(!/^\d+$/.test(len)||Number(len)>MAX_BODY)) throw new PublicError("Payload too large",413);
+  if(len!==null&&(!/^\d+$/.test(len)||Number(len)>maxBytes)) throw new PublicError("Payload too large",413);
   const reader=request.body?.getReader();
   if(!reader) throw new PublicError("Missing body",400);
   const decoder=new TextDecoder("utf-8",{fatal:true});
@@ -121,7 +125,7 @@ async function readBounded(request) {
       const {done,value}=await reader.read();
       if(done) break;
       bytes+=value.byteLength;
-      if(bytes>MAX_BODY) {await reader.cancel();throw new PublicError("Payload too large",413);}
+      if(bytes>maxBytes) {await reader.cancel();throw new PublicError("Payload too large",413);}
       body+=decoder.decode(value,{stream:true});
     }
     body+=decoder.decode();
@@ -141,15 +145,28 @@ export default {
       await verifySource(request,env);
       if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
       let body;
-      try {body=await readBounded(request);} catch(e) {if(e instanceof PublicError) throw e; throw new PublicError("Invalid request body",400);}
+      const allowLargeDaily=dailyPilot(env);
+      try {body=await readBounded(request,allowLargeDaily?MAX_DAILY_BODY:MAX_BODY);} catch(e) {if(e instanceof PublicError) throw e; throw new PublicError("Invalid request body",400);}
       let parsed;
       try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
       if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)||!Object.keys(parsed).length||
         Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
-      // In the restricted pilot reject out-of-scope data before queue retention.
-      await checkPilot(parsed,env);
-      // Do not write user data before acknowledgement.
-      // Encrypt the message independently of OAuth keys and await durable receipt.
+      const dailyOnly=Object.keys(parsed).length===1&&Array.isArray(parsed.dailies);
+      if(new TextEncoder().encode(body).byteLength>MAX_BODY&&!(allowLargeDaily&&dailyOnly))
+        throw new PublicError("Payload too large",413);
+      // Validate the entire delivery and enforce account and category scope
+      // before discarding fields. No partial acknowledgement of foreign or
+      // malformed events. The original payload is never persisted for dailies.
+      const events=await checkPilot(parsed,env);
+      if(allowLargeDaily&&dailyOnly) {
+        if(!events) throw new PublicError("Pilot unavailable",503);
+        parsed={dailies:events.data.map(({id,item})=>({
+          userId:id,calendarDate:item.day,restingHeartRateInBeatsPerMinute:item.resting
+        }))};
+      }
+      // Keep version 2 compatible with the existing consumer. It revalidates
+      // the projected payload, consent, account, stage and receipt time.
+      // Encrypt independently of OAuth keys and await durable queue receipt.
       const envelope=JSON.stringify({receivedAt,payload:parsed});
       if(new TextEncoder().encode(envelope).byteLength>MAX_BODY+128) throw new PublicError("Payload too large",413);
       const sealed=await seal(queueCrypto(env),envelope);

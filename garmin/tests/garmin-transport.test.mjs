@@ -194,3 +194,34 @@ test("queued pilot delivery is rechecked against current scope before database a
   await transport.queue({messages:[{body:{version:2,sealed},ack(){ack++;},retry(){retry++;}}]},{...e,GARMIN_DB:db});
   assert.equal(dbAccess,0);assert.equal(ack,0);assert.equal(retry,1);
 });
+
+
+test("large daily pilot requests queue only validated necessary measurements",async()=>{
+  let sent;
+  const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",
+    ...await pilotEnv("wellness"),GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
+  const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,
+    unusedFixture:"x".repeat(180*1024)};
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily]}}),e)).status,200);
+  assert.equal(sent.version,2);
+  assert.ok(JSON.stringify(sent).length<1024);
+  const envelope=JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed));
+  assert.deepEqual(envelope.payload,{dailies:[{userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52}]});
+  assert.ok(Number.isSafeInteger(envelope.receivedAt));
+});
+
+test("large daily pilot cannot bypass account, stage, event count or input limits",async()=>{
+  let sent=0;
+  const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",
+    ...await pilotEnv("wellness"),GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
+  const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,
+    unusedFixture:"x".repeat(180*1024)};
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily,{...daily,userId:"other_fixture"}]}}),e)).status,403);
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily,{...daily,calendarDate:"invalid"}]}}),e)).status,422);
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily],activities:pilotActivity.activities}}),e)).status,413);
+  assert.equal((await transport.fetch(request({payload:{dailies:[daily]}}),{...e,GARMIN_PILOT_STAGE:"activities"})).status,413);
+  assert.equal((await transport.fetch(request({payload:{dailies:[{...daily,unusedFixture:"x".repeat(2*1024*1024)}]}}),e)).status,413);
+  const small={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52};
+  assert.equal((await transport.fetch(request({payload:{dailies:Array.from({length:101},()=>small)}}),e)).status,413);
+  assert.equal(sent,0);
+});
