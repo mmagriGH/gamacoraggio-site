@@ -11,7 +11,11 @@
     "logs": {"enabled": false, "invocation_logs": false, "persist": false},
     "traces": {"enabled": false, "persist": false}
   },
+  // Retention cron is inert until explicit review and deployment.
+  "triggers": {"crons": ["0 * * * *"]},
   "vars": {
+    "GARMIN_RETENTION_REVIEWED": "false",
+    "GARMIN_RETENTION_DAYS": "30",
     "GARMIN_PUSH_ENABLED": "false",
     "GARMIN_SECURITY_REVIEWED": "false",
     "GARMIN_PAYLOAD_REVIEWED": "false",
