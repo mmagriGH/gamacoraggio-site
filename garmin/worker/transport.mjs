@@ -1,6 +1,6 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
-import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy} from "../../functions/_lib/garmin-core.js";
+import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy,productionAccessSettings,requireProductionAccount} from "../../functions/_lib/garmin-core.js";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
 function ipv4(value) {
@@ -94,13 +94,24 @@ async function checkPilot(payload,env) {
     (pilot.stage==="activities"&&e.kind!=="activities"))) throw new PublicError("Outside pilot stage",422);
   return events;
 }
+async function checkDeliveryScope(payload,env) {
+  const pilot=await checkPilot(payload,env);
+  if(env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="production") return pilot;
+  const policy=productionAccessSettings(env);
+  if(!policy) throw new PublicError("Production access unavailable",503);
+  if(policy.mode!=="verification") return pilot;
+  const events=validate(payload,configuredHRVMapping(env));
+  if(!events.controls.length&&!events.data.length) throw new PublicError("Empty verification delivery",422);
+  for(const event of [...events.controls,...events.data]) await requireProductionAccount(env,event.id);
+  return events;
+}
 export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
   if(env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production"&&
     (env.GARMIN_PRODUCTION_INGRESS_REVIEWED!=="true"||
       env.GARMIN_RETENTION_REVIEWED!=="true"||env.GARMIN_QUEUE_RETENTION_REVIEWED!=="true"||
       !["bearer","source_network"].includes(env.GARMIN_AUTH_MODE)||
-      env.GARMIN_PILOT_STAGE!==undefined)) return "not_configured";
+      env.GARMIN_PILOT_STAGE!==undefined||!productionAccessSettings(env))) return "not_configured";
   try { retentionPolicy(env); } catch { return "not_configured"; }
   const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
     ["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)&&!!sourceSettings(env);
@@ -199,7 +210,7 @@ export default {
       // Validate the entire delivery and enforce account and category scope
       // before discarding fields. No partial acknowledgement of foreign or
       // malformed events. The original payload is never persisted for dailies.
-      const events=await checkPilot(parsed,env);
+      const events=await checkDeliveryScope(parsed,env);
       if(allowLargeDaily&&dailyOnly) {
         // Production has no single-account pilot allowlist. Validate the
         // entire daily-only delivery before projection; consumer still
@@ -230,7 +241,7 @@ export default {
         // Do not automatically replay old or unversioned envelopes. Expired
         // control events also require operator review, not silent acknowledgement.
         if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
-        await checkPilot(body.payload,env);
+        await checkDeliveryScope(body.payload,env);
         const events=validate(body.payload,configuredHRVMapping(env));
         const retained=retainedGarminEvents(events,env,body.receivedAt,now);
         await ingest(env.GARMIN_DB,retained,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");

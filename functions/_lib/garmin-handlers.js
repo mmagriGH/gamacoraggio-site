@@ -2,7 +2,7 @@ import {
   callbackURL, GARMIN_AUTHORIZE, GARMIN_USER_ID, GARMIN_PERMISSIONS, GARMIN_REVOKE,
   currentSeconds, PublicError, json, html, handleError, requireReady, randomSecret,
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
-  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess
+  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
 } from "./garmin-core.js";
 
 const run = async (context, handler, asHtml = false, allowWithdrawal = false) => {
@@ -66,14 +66,23 @@ export const callback = context => run(context, async ({request,env}) => {
   }
   await requireOAuthPilotAccount(env,identity.userId);
   const now=currentSeconds();
+  // D1 serializes this INSERT statement. Checking distinct linked users
+  // within the same statement avoids a race at the Starter capacity limit.
+  const production=productionAccessSettings(env);
+  const capacity=production?.capacity??1;
   const saved=await env.GARMIN_DB.prepare(
-    "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?) "+
+    "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?) AND (EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR (SELECT COUNT(DISTINCT garmin_user_id) FROM garmin_connections) < ?) "+
     "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=MAX(garmin_connections.updated_at+1,excluded.updated_at) WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id AND garmin_connections.updated_at<=?"
   ).bind(flow.device_hash,identity.userId,
     await seal(env,token.access_token),await seal(env,token.refresh_token),
     now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
-    JSON.stringify(normalizedPermissions(permissions)),now,now,state,flow.device_hash,consumedAt,now,flow.expires_at-600).run();
-  if(saved.meta?.changes!==1) throw new PublicError("Garmin consent or connection changed during sign-in; start again",409);
+    JSON.stringify(normalizedPermissions(permissions)),now,now,state,flow.device_hash,consumedAt,now,identity.userId,capacity,flow.expires_at-600).run();
+  if(saved.meta?.changes!==1) {
+    const counts=await env.GARMIN_DB.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n, COUNT(CASE WHEN garmin_user_id=? THEN 1 END) AS existing FROM garmin_connections").bind(identity.userId).first();
+    if(!Number(counts?.existing)&&Number(counts?.n)>=capacity)
+      throw new PublicError("Garmin connection capacity has been reached",409);
+    throw new PublicError("Garmin consent or connection changed during sign-in; start again",409);
+  }
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
@@ -277,7 +286,7 @@ export function displayScopes(rows,env) {
 // Backend attestations are independent of display, account consent and
 // local coaching opt-in. Preview data can never activate planning or AI.
 export function reviewedGarminUses(env,access,pilot) {
-  const production=!pilot&&env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production";
+  const production=!pilot&&productionAccessSettings(env)?.mode==="starter";
   const planningAllowed=production&&access.activityAllowed&&env.GARMIN_PLANNING_REVIEWED==="true";
   const processorAllowed=production&&env.GARMIN_MODEL_PROCESSOR_REVIEWED==="true";
   const aiAllowed=planningAllowed&&processorAllowed&&env.GARMIN_AI_REVIEWED==="true";

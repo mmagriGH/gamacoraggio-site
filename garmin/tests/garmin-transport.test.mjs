@@ -261,7 +261,7 @@ test("retention replay filter preserves consent controls and refuses old summari
   assert.deepEqual(retainedGarminEvents(events,{},now,now),events);
 });
 test("production ingress requires independent storage and queue retention review",()=>{
-  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
     GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true"};
   assert.equal(transportState(reviewed),"ready");
   for(const gate of ["GARMIN_PRODUCTION_INGRESS_REVIEWED","GARMIN_RETENTION_REVIEWED","GARMIN_QUEUE_RETENTION_REVIEWED"])
@@ -272,7 +272,7 @@ test("production ingress requires independent storage and queue retention review
 
 test("production daily projection requires explicit review and minimizes multi-account deliveries",async()=>{
   let sent;
-  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
     GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",
     GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
   const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,

@@ -4,7 +4,7 @@ import {webcrypto} from "node:crypto";
 import {
   PublicError, randomSecret, sha256, pkceChallenge, seal, unseal,
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
-  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount, requireReviewedOAuthAccess
+  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount, requireReviewedOAuthAccess, productionAccessSettings, requireProductionAccount
 } from "../../functions/_lib/garmin-core.js";
 import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState,reviewedGarminUses} from "../../functions/_lib/garmin-handlers.js";
 
@@ -203,7 +203,7 @@ test("Pages OAuth pilot denies missing, expired, foreign and overlong scope", as
 });
 
 test("Garmin planning and AI require independent production reviews and cannot run in pilot",()=>{
-  const reviewed={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PLANNING_REVIEWED:"true",
+  const reviewed={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PLANNING_REVIEWED:"true",
     GARMIN_MODEL_PROCESSOR_REVIEWED:"true",GARMIN_AI_REVIEWED:"true"};
   const access={activityAllowed:true,healthAllowed:false};
   assert.deepEqual(reviewedGarminUses({},access,null),{planningAllowed:false,processorAllowed:false,aiAllowed:false});
@@ -217,7 +217,31 @@ test("Garmin planning and AI require independent production reviews and cannot r
 test("production OAuth requires explicit reviewed environment; withdrawal can continue while disabled",()=>{
   assert.throws(()=>requireReviewedOAuthAccess({}),e=>e.status===503);
   assert.throws(()=>requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production"}),e=>e.status===503);
-  assert.equal(requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true"}),null);
+  assert.equal(requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true"}),null);
   assert.doesNotThrow(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false"},true));
   assert.throws(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false",GARMIN_DB:undefined},true),e=>e.status===503);
+});
+
+test("production verification admits exactly two configured identities without preview expiry",async()=>{
+  const digest=async id=>Array.from(await sha256(id),b=>b.toString(16).padStart(2,"0")).join("");
+  const a=await digest("fixture-a"), b=await digest("fixture-b");
+  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",
+    GARMIN_PRODUCTION_ACCESS_MODE:"verification",GARMIN_VERIFICATION_ACCOUNT_SHA256S:a+","+b};
+  assert.equal(requireReviewedOAuthAccess(e,1),null);
+  assert.equal(requireReviewedOAuthAccess(e,2000000000),null);
+  assert.equal(productionAccessSettings(e).capacity,2);
+  await requireProductionAccount(e,"fixture-a");
+  await requireProductionAccount(e,"fixture-b");
+  await assert.rejects(requireProductionAccount(e,"fixture-c"),err=>err.status===403);
+  for(const value of [a,a+","+a,a+","+b+",bad",""]) {
+    assert.equal(productionAccessSettings({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:value}),null);
+  }
+  assert.equal(reviewedGarminUses({...e,GARMIN_PLANNING_REVIEWED:"true",GARMIN_AI_REVIEWED:"true",
+    GARMIN_MODEL_PROCESSOR_REVIEWED:"true"},{activityAllowed:true},null).aiAllowed,false);
+});
+test("Starter mode requires an explicitly reviewed positive connected-user limit",()=>{
+  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true"};
+  for(const limit of [undefined,"0","1.5","-1","999999999999"]) assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:limit}),null);
+  assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:"10"}).capacity,10);
+  assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:"10",GARMIN_STARTER_LAUNCH_REVIEWED:"false"}),null);
 });

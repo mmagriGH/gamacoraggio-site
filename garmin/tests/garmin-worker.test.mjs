@@ -240,7 +240,7 @@ async function authorizedFixture(t) {
   const request=new Request("https://fixture.invalid/context",{headers:{Authorization:"Bearer "+token}});
   const hash=await deviceHash(request);
   f.sql.prepare("UPDATE garmin_connections SET device_hash=?,access_expires_at=?").run(hash,Math.floor(Date.now()/1000)+3600);
-  const env={...f.env,GARMIN_INTEGRATION_ENABLED:"true",GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_ACTIVITY_DISPLAY_REVIEWED:"true",GARMIN_WELLNESS_DISPLAY_REVIEWED:"true",GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}};
+  const env={...f.env,GARMIN_INTEGRATION_ENABLED:"true",GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_ACTIVITY_DISPLAY_REVIEWED:"true",GARMIN_WELLNESS_DISPLAY_REVIEWED:"true",GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}};
   return {...f,env,request,hash};
 }
 test("context suppresses disabled delivery and separates authorized categories",async t=>{

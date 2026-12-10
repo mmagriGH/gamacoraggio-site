@@ -73,19 +73,48 @@ export function requireOAuthPilot(env,now=currentSeconds()) {
     throw new PublicError("Garmin pilot is unavailable",503);
   return {digest,expires,stage:env.GARMIN_PILOT_STAGE};
 }
+// Permanent production verification is separate from the short, network-only
+// preview pilot. The same admission policy must be configured in Pages/Worker.
+export function productionAccessSettings(env) {
+  if(env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="production") return null;
+  if(env.GARMIN_PRODUCTION_ACCESS_MODE==="verification") {
+    const raw=env.GARMIN_VERIFICATION_ACCOUNT_SHA256S;
+    const digests=typeof raw==="string"?raw.split(","):[];
+    if(digests.length!==2||new Set(digests).size!==2||
+      !digests.every(x=>/^[a-f0-9]{64}$/.test(x))) return null;
+    return {mode:"verification",capacity:2,digests};
+  }
+  if(env.GARMIN_PRODUCTION_ACCESS_MODE==="starter"&&env.GARMIN_STARTER_LAUNCH_REVIEWED==="true"&&
+    /^[1-9][0-9]{0,8}$/.test(env.GARMIN_STARTER_USER_LIMIT||"")) {
+    return {mode:"starter",capacity:Number(env.GARMIN_STARTER_USER_LIMIT),digests:[]};
+  }
+  return null;
+}
+export async function requireProductionAccount(env,userID) {
+  const policy=productionAccessSettings(env);
+  if(!policy) throw new PublicError("Garmin production access is not configured",503);
+  if(policy.mode==="verification") {
+    if(typeof userID!=="string"||!userID) throw new PublicError("Outside verification account",403);
+    const digest=Array.from(await sha256(userID),b=>b.toString(16).padStart(2,"0")).join("");
+    if(!policy.digests.includes(digest)) throw new PublicError("Outside verification account",403);
+  }
+}
 // Production OAuth requires separate approval. Missing preview config never
 // falls back to the production account namespace.
 export function requireReviewedOAuthAccess(env,now=currentSeconds()) {
   const pilot=requireOAuthPilot(env,now);
   if(pilot) return pilot;
   if(env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="production"||
-    env.GARMIN_PRODUCTION_OAUTH_REVIEWED!=="true")
+    env.GARMIN_PRODUCTION_OAUTH_REVIEWED!=="true"||!productionAccessSettings(env))
     throw new PublicError("Garmin production authorization is not enabled",503);
   return null;
 }
 export async function requireOAuthPilotAccount(env,userID,now=currentSeconds()) {
   const pilot=requireOAuthPilot(env,now);
-  if(!pilot) return;
+  if(!pilot) {
+    await requireProductionAccount(env,userID);
+    return;
+  }
   if(typeof userID!=="string"||!userID) throw new PublicError("Outside pilot account",403);
   const digest=Array.from(await sha256(userID),b=>b.toString(16).padStart(2,"0")).join("");
   if(digest!==pilot.digest) throw new PublicError("Outside pilot account",403);
