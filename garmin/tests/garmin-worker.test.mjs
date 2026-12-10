@@ -439,9 +439,11 @@ test("authorization check fails closed for expired token, upstream rejection or 
   const f=await authorizedFixture(t), original=globalThis.fetch;
   t.after(()=>{globalThis.fetch=original;});
   globalThis.fetch=async()=>{throw Error("unexpected upstream call");};
-  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=1").run();
+  // An expired access token alone is renewable. Only an expired refresh
+  // credential must produce refresh_required without contacting Garmin.
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=1,refresh_expires_at=1").run();
   assert.equal((await (await verifyAuthorization({request:f.request,env:f.env})).json()).state,"refresh_required");
-  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=?").run(Math.floor(Date.now()/1000)+3600);
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=?,refresh_expires_at=NULL").run(Math.floor(Date.now()/1000)+3600);
   globalThis.fetch=async()=>new Response("private upstream error",{status:401});
   const rejected=await verifyAuthorization({request:f.request,env:f.env});
   assert.equal(rejected.status,502);assert.match((await rejected.json()).error,/HTTP 401/);
@@ -494,4 +496,49 @@ test("unreviewed production OAuth and category access remain closed",async t=>{
   const body=await result.json();
   assert.deepEqual(body.access,{activityAllowed:false,healthAllowed:false});
   assert.equal(body.activities.length,0);
+});
+
+
+test("authorization verification renews expired access with valid refresh and preserves account grants",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=1,refresh_expires_at=NULL").run();
+  const before=f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash=?").get(f.hash);
+  let refreshCalls=0,identityCalls=0,permissionCalls=0;
+  globalThis.fetch=async url=>{
+    if(url.endsWith("/token")){
+      refreshCalls++;
+      return Response.json({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600});
+    }
+    if(url.endsWith("/id")){identityCalls++;return Response.json({userId:id});}
+    if(url.endsWith("/permissions")){permissionCalls++;return Response.json(JSON.parse(grant));}
+    throw Error("unexpected fixture route");
+  };
+  const response=await verifyAuthorization({request:f.request,env:f.env});
+  assert.equal(response.status,200);
+  const body=await response.json();
+  assert.equal(body.state,"verified");
+  assert.equal(body.activityGranted,true);
+  assert.equal(body.healthGranted,true);
+  assert.deepEqual([refreshCalls,identityCalls,permissionCalls],[1,1,1]);
+  const after=f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash=?").get(f.hash);
+  assert.equal(after.garmin_user_id,before.garmin_user_id);
+  assert.equal(after.permissions_json,before.permissions_json);
+  assert.equal(await unseal(f.env,after.refresh_ciphertext),"new_refresh");
+  assert.ok(after.access_expires_at>Math.floor(Date.now()/1000));
+  assert.equal(f.count("garmin_connections"),1);
+});
+
+test("ambiguous automatic renewal fails closed without reusing the refresh token",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  f.sql.prepare("UPDATE garmin_connections SET access_expires_at=1").run();
+  let calls=0;
+  globalThis.fetch=async()=>{calls++;throw Error("fixture network interruption");};
+  const first=await verifyAuthorization({request:f.request,env:f.env});
+  assert.ok(first.status>=400);
+  const after=f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash=?").get(f.hash);
+  assert.equal(after.access_expires_at,-1);
+  assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
+  assert.equal(calls,1);
 });
