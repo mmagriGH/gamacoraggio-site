@@ -71,7 +71,7 @@ export function requireOAuthPilot(env,now=currentSeconds()) {
     !/^[a-f0-9]{64}$/.test(digest||"")||
     !Number.isSafeInteger(expires)||expires<=now||expires-now>86400)
     throw new PublicError("Garmin pilot is unavailable",503);
-  return {digest,expires};
+  return {digest,expires,stage:env.GARMIN_PILOT_STAGE};
 }
 export async function requireOAuthPilotAccount(env,userID,now=currentSeconds()) {
   const pilot=requireOAuthPilot(env,now);
@@ -79,6 +79,16 @@ export async function requireOAuthPilotAccount(env,userID,now=currentSeconds()) 
   if(typeof userID!=="string"||!userID) throw new PublicError("Outside pilot account",403);
   const digest=Array.from(await sha256(userID),b=>b.toString(16).padStart(2,"0")).join("");
   if(digest!==pilot.digest) throw new PublicError("Outside pilot account",403);
+}
+// One policy for actual deletion, query visibility and consumer replay.
+// UTC civil days are used for daily summaries; timestamps for activities.
+export function retentionPolicy(env,now=currentSeconds()) {
+  if(env.GARMIN_RETENTION_REVIEWED!=="true") return null;
+  if(!Number.isSafeInteger(now)||now<=0||
+    !/^(?:[1-9]|[12][0-9]|30)$/.test(env.GARMIN_RETENTION_DAYS||""))
+    throw new PublicError("Garmin retention configuration is invalid",503);
+  const days=Number(env.GARMIN_RETENTION_DAYS),cutoff=now-days*86400;
+  return {days,cutoff,day:new Date(cutoff*1000).toISOString().slice(0,10)};
 }
 function bytesToB64(bytes) {
   let value="";

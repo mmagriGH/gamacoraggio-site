@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {webcrypto} from "node:crypto";
-import transport,{parseNetworks,matchesNetworks,transportState,pruneExpiredGarminRecords} from "../worker/transport.mjs";
+import transport,{parseNetworks,matchesNetworks,transportState,pruneExpiredGarminRecords,retainedGarminEvents} from "../worker/transport.mjs";
 import {normalizedPermissions} from "../../functions/_lib/garmin-handlers.js";
 import {unseal,seal} from "../../functions/_lib/garmin-core.js";
 if(!globalThis.crypto) Object.defineProperty(globalThis,"crypto",{value:webcrypto});
@@ -244,4 +244,27 @@ test("scheduled retention is opt-in, validates its duration and deletes real row
   assert.equal(writes,0);
   assert.deepEqual(await pruneExpiredGarminRecords({GARMIN_DB:db,GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"7"},1700000000),{enabled:true});
   assert.equal(writes,1);
+});
+
+test("retention replay filter preserves consent controls and refuses old summaries",()=>{
+  const now=1700000000,cutoff=now-7*86400,day=new Date(cutoff*1000).toISOString().slice(0,10);
+  const older=new Date((cutoff-86400)*1000).toISOString().slice(0,10);
+  const control={kind:"deregistrations",id:"fixture_user"};
+  const oldActivity={kind:"activities",item:{stamp:cutoff-1}};
+  const currentActivity={kind:"activities",item:{stamp:cutoff}};
+  const oldHealth={kind:"normalizedHRV",item:{day:older}};
+  const currentHealth={kind:"sleeps",item:{day}};
+  const events={controls:[control],data:[oldActivity,currentActivity,oldHealth,currentHealth]};
+  const reviewed={GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"7"};
+  assert.deepEqual(retainedGarminEvents(events,reviewed,now,now),{controls:[control],data:[currentActivity,currentHealth]});
+  assert.deepEqual(retainedGarminEvents(events,reviewed,cutoff-1,now),{controls:[control],data:[]});
+  assert.deepEqual(retainedGarminEvents(events,{},now,now),events);
+});
+test("production ingress requires independent storage and queue retention review",()=>{
+  const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true"};
+  assert.equal(transportState(reviewed),"ready");
+  for(const gate of ["GARMIN_PRODUCTION_INGRESS_REVIEWED","GARMIN_RETENTION_REVIEWED","GARMIN_QUEUE_RETENTION_REVIEWED"])
+    assert.equal(transportState({...reviewed,[gate]:"false"}),"not_configured");
+  assert.equal(transportState({...reviewed,GARMIN_RETENTION_DAYS:"31"}),"not_configured");
 });

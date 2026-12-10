@@ -1,6 +1,6 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
-import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256} from "../../functions/_lib/garmin-core.js";
+import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy} from "../../functions/_lib/garmin-core.js";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
 function ipv4(value) {
@@ -98,8 +98,10 @@ export function transportState(env) {
   if(env.GARMIN_PUSH_ENABLED!=="true") return "disabled";
   if(env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production"&&
     (env.GARMIN_PRODUCTION_INGRESS_REVIEWED!=="true"||
+      env.GARMIN_RETENTION_REVIEWED!=="true"||env.GARMIN_QUEUE_RETENTION_REVIEWED!=="true"||
       !["bearer","source_network"].includes(env.GARMIN_AUTH_MODE)||
       env.GARMIN_PILOT_STAGE!==undefined)) return "not_configured";
+  try { retentionPolicy(env); } catch { return "not_configured"; }
   const auth=env.GARMIN_AUTH_MODE==="bearer"?readiness(env)==="ready":
     ["source_network","source_network_only"].includes(env.GARMIN_AUTH_MODE)&&!!sourceSettings(env);
   if(!auth||((env.GARMIN_AUTH_MODE==="source_network_only"||env.GARMIN_PILOT_STAGE!==undefined)&&!pilotSettings(env))||env.GARMIN_SECURITY_REVIEWED!=="true"||env.GARMIN_PAYLOAD_REVIEWED!=="true"||
@@ -140,12 +142,10 @@ async function readBounded(request,maxBytes=MAX_BODY) {
 // ingress readiness. Deletion remains possible while ingestion is disabled.
 // Do not infer approval from the examples or from the presence of a cron.
 export async function pruneExpiredGarminRecords(env,now=currentSeconds()) {
-  if(env.GARMIN_RETENTION_REVIEWED!=="true") return {enabled:false};
-  if(!env.GARMIN_DB||!Number.isSafeInteger(now)||now<=0||
-    !/^(?:[1-9]|[12][0-9]|30)$/.test(env.GARMIN_RETENTION_DAYS||""))
-    throw new PublicError("Garmin retention configuration is invalid",503);
-  const cutoff=now-Number(env.GARMIN_RETENTION_DAYS)*86400;
-  const day=new Date(cutoff*1000).toISOString().slice(0,10);
+  const policy=retentionPolicy(env,now);
+  if(!policy) return {enabled:false};
+  if(!env.GARMIN_DB) throw new PublicError("Garmin retention configuration is invalid",503);
+  const {cutoff,day}=policy;
   const results=await env.GARMIN_DB.batch([
     env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE expires_at<=?").bind(now),
     env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE started_at<? OR received_at<?").bind(cutoff,cutoff),
@@ -153,6 +153,17 @@ export async function pruneExpiredGarminRecords(env,now=currentSeconds()) {
   ]);
   if(results.some(r=>r.success===false)) throw new Error("Garmin retention cleanup failed");
   return {enabled:true};
+}
+
+// Prevent delayed or freshly replayed old measurements from reappearing
+// after retention deletion. Consent notices are never filtered by this rule.
+export function retainedGarminEvents(events,env,receivedAt,now=currentSeconds()) {
+  const policy=retentionPolicy(env,now);
+  if(!policy) return events;
+  const data=receivedAt<policy.cutoff?[]:events.data.filter(({kind,item})=>
+    kind==="activities"?Number.isSafeInteger(item.stamp)&&item.stamp>=policy.cutoff:
+    typeof item.day==="string"&&item.day>=policy.day);
+  return {controls:events.controls,data};
 }
 
 export default {
@@ -212,7 +223,8 @@ export default {
         if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
         await checkPilot(body.payload,env);
         const events=validate(body.payload,configuredHRVMapping(env));
-        await ingest(env.GARMIN_DB,events,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");
+        const retained=retainedGarminEvents(events,env,body.receivedAt,now);
+        await ingest(env.GARMIN_DB,retained,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");
         message.ack();
       } catch {
         // Queue retry/DLQ policy handles failures. Never log bodies or errors

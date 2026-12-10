@@ -2,7 +2,7 @@ import {
   callbackURL, GARMIN_AUTHORIZE, GARMIN_USER_ID, GARMIN_PERMISSIONS, GARMIN_REVOKE,
   currentSeconds, PublicError, json, html, handleError, requireReady, randomSecret,
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
-  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount
+  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy
 } from "./garmin-core.js";
 
 const run = async (context, handler, asHtml = false) => {
@@ -288,26 +288,31 @@ export const contextData = context => run(context, async ({request,env}) => {
   const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(conn.garmin_user_id).all()).results||[];
   const before=await snapshot();
   if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json)) return empty(true,state);
-  const access=displayScopes(before,env);
+  const granted=displayScopes(before,env);
+  const activePilot=requireOAuthPilot(env);
+  const access={activityAllowed:granted.activityAllowed&&activePilot?.stage!=="controls",
+    healthAllowed:granted.healthAllowed&&(!activePilot||activePilot.stage==="wellness")};
   if(!access.activityAllowed&&!access.healthAllowed) return empty(true,state);
   // Extended history is independently gated until display/retention review.
   // It exposes only already stored, authorized summaries; never backfills.
   const extended=env.GARMIN_EXTENDED_HISTORY_REVIEWED==="true";
   const now=currentSeconds();
-  const from=now-(extended?30:7)*86400;
-  const dayFrom=new Date((now-30*86400)*1000).toISOString().slice(0,10);
+  const retention=retentionPolicy(env,now);
+  const historyDays=Math.min(extended?30:7,retention?.days??30);
+  const from=now-historyDays*86400;
+  const dayFrom=new Date((now-Math.min(extended?30:7,retention?.days??30)*86400)*1000).toISOString().slice(0,10);
+  const receiptClause=retention?" AND received_at>=?":"";
+  const receiptArgs=retention?[retention.cutoff]:[];
   const dayTo=new Date((now+86400)*1000).toISOString().slice(0,10);
   // HRV exposure requires an independent review and the additive migration.
   const hrvReviewed=env.GARMIN_HRV_DISPLAY_REVIEWED==="true";
   const healthColumns="event_kind,observed_date,sleep_seconds,resting_hr"+(hrvReviewed?",hrv_milliseconds":"");
   const healthKinds=hrvReviewed?"('dailies','sleeps','hrv')":"('dailies','sleeps')";
   const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
-    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=? ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,extended?200:60).all():null,
-    access.healthAllowed?(extended
-      ?env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN "+healthKinds+" ORDER BY observed_date DESC,event_kind LIMIT "+(hrvReviewed?96:64)).bind(conn.garmin_user_id,dayFrom,dayTo).all()
-      :env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds+" ORDER BY observed_date DESC,event_kind LIMIT "+(hrvReviewed?21:14)).bind(conn.garmin_user_id).all()):null,
-    access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?").bind(conn.garmin_user_id).first():null,
-    access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds).bind(conn.garmin_user_id).first():null
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=?"+receiptClause+" ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,...receiptArgs,extended?200:60).all():null,
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN "+healthKinds+receiptClause+" ORDER BY observed_date DESC,event_kind LIMIT ?").bind(conn.garmin_user_id,dayFrom,dayTo,...receiptArgs,extended?(hrvReviewed?96:64):(hrvReviewed?21:14)).all():null,
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?"+(retention?" AND started_at>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.cutoff]:[]),...receiptArgs).first():null,
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds+(retention?" AND observed_date>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.day]:[]),...receiptArgs).first():null
   ]);
   // Suppress results if consent/linkage changed while the queries ran.
   const after=await snapshot();
@@ -315,7 +320,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
   const pilot=requireOAuthPilot(env);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
-    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:extended?30:7,
+    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
     pilotExpiresAt:pilot?.expires??null});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
