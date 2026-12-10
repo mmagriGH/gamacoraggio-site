@@ -57,6 +57,29 @@ export function requireReady(env) {
     if (!env[key]) throw new PublicError("Garmin integration is not configured",503);
   }
 }
+// Pages must independently enforce the same bounded pilot as ingestion.
+// Withdrawal deliberately does not depend on a still-active pilot.
+export function requireOAuthPilot(env,now=currentSeconds()) {
+  const preview=new URL(callbackURL(env)).hostname!=="gamacoraggio.com";
+  const configured=env.GARMIN_DEPLOYMENT_ENVIRONMENT==="preview"||
+    env.GARMIN_PILOT_STAGE!==undefined||env.GARMIN_AUTH_MODE==="source_network_only";
+  if(!preview&&!configured) return null;
+  const expires=Number(env.GARMIN_PILOT_EXPIRES_AT);
+  const digest=env.GARMIN_PILOT_ACCOUNT_SHA256;
+  if(!preview||env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="preview"||
+    !["controls","activities","wellness"].includes(env.GARMIN_PILOT_STAGE)||
+    !/^[a-f0-9]{64}$/.test(digest||"")||
+    !Number.isSafeInteger(expires)||expires<=now||expires-now>86400)
+    throw new PublicError("Garmin pilot is unavailable",503);
+  return {digest,expires};
+}
+export async function requireOAuthPilotAccount(env,userID,now=currentSeconds()) {
+  const pilot=requireOAuthPilot(env,now);
+  if(!pilot) return;
+  if(typeof userID!=="string"||!userID) throw new PublicError("Outside pilot account",403);
+  const digest=Array.from(await sha256(userID),b=>b.toString(16).padStart(2,"0")).join("");
+  if(digest!==pilot.digest) throw new PublicError("Outside pilot account",403);
+}
 function bytesToB64(bytes) {
   let value="";
   for(let i=0;i<bytes.length;i+=8192) value+=String.fromCharCode(...bytes.subarray(i,i+8192));
