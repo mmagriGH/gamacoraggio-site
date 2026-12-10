@@ -6,7 +6,7 @@ import {
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
   garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState,reviewedGarminUses} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -200,4 +200,16 @@ test("Pages OAuth pilot denies missing, expired, foreign and overlong scope", as
     {GARMIN_PILOT_ACCOUNT_SHA256:""},{GARMIN_DEPLOYMENT_ENVIRONMENT:"production"},{GARMIN_PILOT_STAGE:"all"}])
     assert.throws(()=>requireOAuthPilot({...pilot,...change},now),e=>e.status===503);
   assert.throws(()=>requireOAuthPilot({GARMIN_REDIRECT_URI:pilot.GARMIN_REDIRECT_URI},now),e=>e.status===503);
+});
+
+test("Garmin planning and AI require independent production reviews and cannot run in pilot",()=>{
+  const reviewed={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PLANNING_REVIEWED:"true",
+    GARMIN_MODEL_PROCESSOR_REVIEWED:"true",GARMIN_AI_REVIEWED:"true"};
+  const access={activityAllowed:true,healthAllowed:false};
+  assert.deepEqual(reviewedGarminUses({},access,null),{planningAllowed:false,processorAllowed:false,aiAllowed:false});
+  assert.deepEqual(reviewedGarminUses(reviewed,access,{stage:"wellness"}),{planningAllowed:false,processorAllowed:false,aiAllowed:false});
+  assert.deepEqual(reviewedGarminUses(reviewed,access,null),{planningAllowed:true,processorAllowed:true,aiAllowed:true});
+  assert.equal(reviewedGarminUses({...reviewed,GARMIN_MODEL_PROCESSOR_REVIEWED:"false"},access,null).aiAllowed,false);
+  assert.equal(reviewedGarminUses({...reviewed,GARMIN_PLANNING_REVIEWED:"false"},access,null).aiAllowed,false);
+  assert.equal(reviewedGarminUses(reviewed,{activityAllowed:false},null).planningAllowed,false);
 });

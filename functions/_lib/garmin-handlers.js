@@ -274,6 +274,15 @@ export function displayScopes(rows,env) {
     healthAllowed:!!configured&&grants.length>0&&grants.every(g=>g.includes(h))
   };
 }
+// Backend attestations are independent of display, account consent and
+// local coaching opt-in. Preview data can never activate planning or AI.
+export function reviewedGarminUses(env,access,pilot) {
+  const production=!pilot&&env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production";
+  const planningAllowed=production&&access.activityAllowed&&env.GARMIN_PLANNING_REVIEWED==="true";
+  const processorAllowed=production&&env.GARMIN_MODEL_PROCESSOR_REVIEWED==="true";
+  const aiAllowed=planningAllowed&&processorAllowed&&env.GARMIN_AI_REVIEWED==="true";
+  return {planningAllowed,processorAllowed,aiAllowed};
+}
 export const contextData = context => run(context, async ({request,env}) => {
   requireOAuthPilot(env);
   const hash=await deviceHash(request);
@@ -321,7 +330,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   const pilot=requireOAuthPilot(env);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
-    pilotExpiresAt:pilot?.expires??null});
+    pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   requireOAuthPilot(env);
