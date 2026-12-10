@@ -293,3 +293,27 @@ test("production daily projection requires explicit review and minimizes multi-a
   assert.equal((await transport.fetch(request({payload:{...payload,activities:body.activities}}),e)).status,413);
   assert.equal(sent,undefined);
 });
+
+
+test("production verification uses two approved identities and never falls back to network-only pilot",async()=>{
+  const digest=async id=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(id))),b=>b.toString(16).padStart(2,"0")).join("");
+  const a=await digest("fixture_user"), b=await digest("second_fixture");
+  let sent=0;
+  const e={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"verification",
+    GARMIN_VERIFICATION_ACCOUNT_SHA256S:a+","+b,GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",
+    GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
+  assert.equal(transportState(e),"ready");
+  const two={activities:[pilotActivity.activities[0],{...pilotActivity.activities[0],userId:"second_fixture"}]};
+  assert.equal((await transport.fetch(request({payload:two}),e)).status,200);
+  const foreign={activities:[...two.activities,{...pilotActivity.activities[0],userId:"foreign_fixture"}]};
+  assert.equal((await transport.fetch(request({payload:foreign}),e)).status,403);
+  assert.equal(sent,1);
+  assert.equal(transportState({...e,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true"}),"not_configured");
+  assert.equal(transportState({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:a}),"not_configured");
+  const sealed=await seal({GARMIN_ENCRYPTION_KEY_B64:key},JSON.stringify({receivedAt:Math.floor(Date.now()/1000),payload:foreign}));
+  let retry=0,ack=0,dbAccess=0;
+  await transport.queue({messages:[{body:{version:2,sealed},retry(){retry++;},ack(){ack++;}}]},
+    {...e,GARMIN_DB:{prepare(){dbAccess++;throw Error("unexpected access");}}});
+  assert.deepEqual([retry,ack,dbAccess],[1,0,0]);
+});

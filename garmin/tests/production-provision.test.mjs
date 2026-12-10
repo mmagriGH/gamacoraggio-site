@@ -23,3 +23,16 @@ test("provisioning refuses a live, preview or invalid configuration",()=>{
   assert.equal(parseArguments(["--account",account]).apply,false);
   assert.equal(parseArguments(["--apply","--account",account,"--location","enam"]).apply,true);
 });
+
+
+test("Pages healthcheck does not call an expired pilot ready",async()=>{
+  const {onRequestGet}=await import("../../functions/endurostrength/api/garmin/healthcheck.js");
+  const env={GARMIN_DB:{prepare(){return {bind(){return {async first(){return {n:4};}};}};}},
+    GARMIN_INTEGRATION_ENABLED:"true",GARMIN_CLIENT_ID:"fixture",GARMIN_CLIENT_SECRET:"fixture",GARMIN_ENCRYPTION_KEY_B64:"fixture",
+    GARMIN_DEPLOYMENT_ENVIRONMENT:"preview",
+    GARMIN_REDIRECT_URI:"https://fixture.gamacoraggio-site.pages.dev/endurostrength/oauth/garmin/callback",
+    GARMIN_PILOT_STAGE:"wellness",GARMIN_PILOT_ACCOUNT_SHA256:"a".repeat(64),GARMIN_PILOT_EXPIRES_AT:"1"};
+  const result=await onRequestGet({env});
+  assert.equal(result.status,503);
+  assert.deepEqual(await result.json(),{service:"endurostrength-garmin",status:"not_configured",database:"ready"});
+});

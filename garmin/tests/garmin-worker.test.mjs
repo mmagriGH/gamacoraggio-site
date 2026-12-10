@@ -542,3 +542,29 @@ test("ambiguous automatic renewal fails closed without reusing the refresh token
   assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
   assert.equal(calls,1);
 });
+
+
+test("Starter cap counts unique accounts atomically and does not charge another installation of an existing account",async t=>{
+  const f=await authorizedFixture(t), before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  const env={...f.env,GARMIN_STARTER_USER_LIMIT:"1"};
+  async function signIn(state,device,user){
+    const now=Math.floor(Date.now()/1000);
+    f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,device,await seal(env,"fixture_verifier"),now+600);
+    globalThis.fetch=async url=>{
+      if(url.endsWith("/token")) return Response.json({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600});
+      if(url.endsWith("/id")) return Response.json({userId:user});
+      if(url.endsWith("/permissions")) return Response.json({permissions:JSON.parse(grant)});
+      throw Error("unexpected upstream route");
+    };
+    return callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env});
+  }
+  const foreign=await signIn("X".repeat(43),"second_fixture_device","another_fixture_user");
+  assert.equal(foreign.status,409);
+  assert.match(await foreign.text(),/capacity has been reached/);
+  assert.equal(f.count("garmin_connections"),1);
+  const same=await signIn("Y".repeat(43),"second_fixture_device",id);
+  assert.equal(same.status,200);
+  assert.equal(f.count("garmin_connections"),2);
+  assert.equal(f.sql.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n FROM garmin_connections").get().n,1);
+});
