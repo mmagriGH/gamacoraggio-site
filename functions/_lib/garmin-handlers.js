@@ -73,16 +73,27 @@ export const callback = context => run(context, async ({request,env}) => {
 export const status = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
-  return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null});
+  return json({connected:!!conn,permissions:conn?storedPermissions(conn.permissions_json):[],lastUpdated:conn?.updated_at||null,authorizationNeedsVerification:!!conn&&conn.access_expires_at<=currentSeconds()});
 });
-// Verify the existing token without initiating OAuth or refreshing credentials.
+// Verify the existing token, renewing through the protected refresh boundary when expired.
 // An observed permission discrepancy quarantines the account; never add grants.
 // Do not return the account ID, token, or raw upstream permission response.
 export const verifyAuthorization = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
-  const conn=await connected(env,hash);
+  let conn=await connected(env,hash);
   if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
-  if(conn.access_expires_at<=currentSeconds()) return json({state:"refresh_required",activityGranted:false,healthGranted:false});
+  if(conn.access_expires_at===-1) throw new PublicError("Garmin refresh is pending or interrupted; check again",409);
+  if(conn.access_expires_at<=currentSeconds()) {
+    if(!conn.refresh_ciphertext||(conn.refresh_expires_at&&conn.refresh_expires_at<=currentSeconds()))
+      return json({state:"refresh_required",activityGranted:false,healthGranted:false});
+    const original=conn;
+    const renewed=await validAccessToken(env,conn);
+    conn=await connected(env,hash);
+    if(!conn||conn.garmin_user_id!==original.garmin_user_id||
+      conn.permissions_json!==original.permissions_json||conn.access_expires_at<=currentSeconds()||
+      await unseal(env,conn.access_ciphertext)!==renewed)
+      throw new PublicError("Garmin connection changed during renewal; check again",409);
+  }
   const id=conn.garmin_user_id;
   const columns="device_hash,updated_at,permissions_json,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at";
   const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT "+columns+" FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(id).all()).results||[];
