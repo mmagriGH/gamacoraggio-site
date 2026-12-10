@@ -313,8 +313,10 @@ export const contextData = context => run(context, async ({request,env}) => {
   const after=await snapshot();
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
   if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
+  const pilot=requireOAuthPilot(env);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
-    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:extended?30:7});
+    delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:extended?30:7,
+    pilotExpiresAt:pilot?.expires??null});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   requireOAuthPilot(env);
