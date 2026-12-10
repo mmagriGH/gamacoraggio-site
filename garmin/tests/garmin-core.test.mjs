@@ -4,7 +4,7 @@ import {webcrypto} from "node:crypto";
 import {
   PublicError, randomSecret, sha256, pkceChallenge, seal, unseal,
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
-  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN
+  garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount
 } from "../../functions/_lib/garmin-core.js";
 import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState} from "../../functions/_lib/garmin-handlers.js";
 
@@ -184,4 +184,20 @@ test("Pages delivery status is fail-closed without a verified service binding",a
   assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response("bad",{status:500})}}),"unavailable");
   assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"disabled"}))}}),"disabled");
   assert.equal(await ingestionState({GARMIN_INGESTION:{fetch:async()=>new Response(JSON.stringify({service:"garmin-ingestion",state:"ready"}))}}),"ready");
+});
+
+test("Pages OAuth pilot denies missing, expired, foreign and overlong scope", async () => {
+  const now=1000000;
+  const digest=Array.from(await sha256("fixture_user"),b=>b.toString(16).padStart(2,"0")).join("");
+  const pilot={GARMIN_REDIRECT_URI:"https://fixture.gamacoraggio-site.pages.dev/endurostrength/oauth/garmin/callback",
+    GARMIN_DEPLOYMENT_ENVIRONMENT:"preview",GARMIN_PILOT_STAGE:"wellness",
+    GARMIN_PILOT_ACCOUNT_SHA256:digest,GARMIN_PILOT_EXPIRES_AT:String(now+60)};
+  assert.equal(requireOAuthPilot({},now),null);
+  assert.equal(requireOAuthPilot(pilot,now).digest,digest);
+  await requireOAuthPilotAccount(pilot,"fixture_user",now);
+  await assert.rejects(requireOAuthPilotAccount(pilot,"foreign_user",now),e=>e.status===403);
+  for(const change of [{GARMIN_PILOT_EXPIRES_AT:String(now)},{GARMIN_PILOT_EXPIRES_AT:String(now+86401)},
+    {GARMIN_PILOT_ACCOUNT_SHA256:""},{GARMIN_DEPLOYMENT_ENVIRONMENT:"production"},{GARMIN_PILOT_STAGE:"all"}])
+    assert.throws(()=>requireOAuthPilot({...pilot,...change},now),e=>e.status===503);
+  assert.throws(()=>requireOAuthPilot({GARMIN_REDIRECT_URI:pilot.GARMIN_REDIRECT_URI},now),e=>e.status===503);
 });
