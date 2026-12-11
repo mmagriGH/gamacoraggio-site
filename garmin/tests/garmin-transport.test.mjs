@@ -310,8 +310,29 @@ test("production verification uses two approved identities and never falls back 
   assert.equal((await transport.fetch(request({payload:foreign}),e)).status,403);
   assert.equal(sent,1);
   assert.equal(transportState({...e,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true"}),"not_configured");
-  assert.equal(transportState({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:a}),"not_configured");
+  assert.equal(transportState({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:a}),"ready");
   const sealed=await seal({GARMIN_ENCRYPTION_KEY_B64:key},JSON.stringify({receivedAt:Math.floor(Date.now()/1000),payload:foreign}));
+  let retry=0,ack=0,dbAccess=0;
+  await transport.queue({messages:[{body:{version:2,sealed},retry(){retry++;},ack(){ack++;}}]},
+    {...e,GARMIN_DB:{prepare(){dbAccess++;throw Error("unexpected access");}}});
+  assert.deepEqual([retry,ack,dbAccess],[1,0,0]);
+});
+
+test("single-account verification rejects foreign and mixed deliveries before queueing or storage",async()=>{
+  const a=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode("fixture_user"))),b=>b.toString(16).padStart(2,"0")).join("");
+  let sent=0;
+  const e={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"verification",
+    GARMIN_VERIFICATION_ACCOUNT_SHA256S:a,GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",
+    GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
+  assert.equal(transportState(e),"ready");
+  assert.equal((await transport.fetch(request({payload:pilotActivity}),e)).status,200);
+  const foreign={activities:[{...pilotActivity.activities[0],userId:"second_fixture"}]};
+  const mixed={activities:[...pilotActivity.activities,...foreign.activities]};
+  for(const payload of [foreign,mixed]) assert.equal((await transport.fetch(request({payload}),e)).status,403);
+  assert.equal(sent,1);
+  assert.equal(transportState({...e,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true"}),"not_configured");
+  const sealed=await seal({GARMIN_ENCRYPTION_KEY_B64:key},JSON.stringify({receivedAt:Math.floor(Date.now()/1000),payload:mixed}));
   let retry=0,ack=0,dbAccess=0;
   await transport.queue({messages:[{body:{version:2,sealed},retry(){retry++;},ack(){ack++;}}]},
     {...e,GARMIN_DB:{prepare(){dbAccess++;throw Error("unexpected access");}}});
