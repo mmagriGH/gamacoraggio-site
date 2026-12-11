@@ -568,3 +568,27 @@ test("Starter cap counts unique accounts atomically and does not charge another 
   assert.equal(f.count("garmin_connections"),2);
   assert.equal(f.sql.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n FROM garmin_connections").get().n,1);
 });
+
+
+test("withdrawal before first connection fences an in-flight OAuth callback",async t=>{
+  const f=await authorizedFixture(t), state="W".repeat(43),now=Math.floor(Date.now()/1000);
+  f.sql.prepare("DELETE FROM garmin_connections").run();
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"fixture_verifier"),now+600);
+  const before=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=before;});
+  let count=0;
+  globalThis.fetch=async()=>{
+    count++;
+    if(count===1)return Response.json({access_token:"new_access",refresh_token:"new_refresh"});
+    if(count===2)return Response.json({userId:id});
+    const withdrawn=await disconnect({request:f.request,env:{...f.env,GARMIN_INTEGRATION_ENABLED:"false",GARMIN_RECOVERY_REVIEWED:"false"}});
+    assert.equal(withdrawn.status,200);
+    assert.equal((await withdrawn.json()).connected,false);
+    return Response.json({permissions:["FIXTURE_ACTIVITY"]});
+  };
+  const response=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
+  assert.equal(response.status,409);
+  assert.equal(f.count("garmin_oauth_flows"),0);
+  assert.equal(f.count("garmin_connections"),0);
+  assert.equal(f.count("garmin_activities"),0);
+});
