@@ -162,7 +162,14 @@ export const verifyAuthorization = context => run(context, async ({request,env})
 export const disconnect = context => run(context, async ({request,env}) => {
   const hash=await deviceHash(request);
   const conn=await connected(env,hash);
-  if(!conn) return json({connected:false});
+  if(!conn) {
+    // Withdrawal before the OAuth callback commits must invalidate its flow.
+    // The callback INSERT checks this state again after upstream awaits.
+    await env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash=?").bind(hash).run();
+    // If a callback committed during the first lookup, require another withdrawal.
+    if(await connected(env,hash)) throw new PublicError("Connection changed; retry disconnect",409);
+    return json({connected:false});
+  }
   const id=conn.garmin_user_id;
   // User withdrawal first: suppress imports and erase local records even if
   // the upstream revocation fails. Keep encrypted credentials solely so that

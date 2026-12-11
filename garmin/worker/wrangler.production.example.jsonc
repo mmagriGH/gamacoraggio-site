@@ -22,6 +22,7 @@
   "triggers": {"crons": ["0 * * * *"]},
   "vars": {
     "GARMIN_RETENTION_REVIEWED": "false",
+    "GARMIN_RECOVERY_REVIEWED": "false",
     "GARMIN_QUEUE_RETENTION_REVIEWED": "false",
     "GARMIN_RETENTION_DAYS": "30",
     "GARMIN_DEPLOYMENT_ENVIRONMENT": "production",

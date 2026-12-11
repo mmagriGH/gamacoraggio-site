@@ -217,7 +217,7 @@ test("Garmin planning and AI require independent production reviews and cannot r
 test("production OAuth requires explicit reviewed environment; withdrawal can continue while disabled",()=>{
   assert.throws(()=>requireReviewedOAuthAccess({}),e=>e.status===503);
   assert.throws(()=>requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production"}),e=>e.status===503);
-  assert.equal(requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true"}),null);
+  assert.equal(requireReviewedOAuthAccess({GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30"}),null);
   assert.doesNotThrow(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false"},true));
   assert.throws(()=>requireReady({...env,GARMIN_INTEGRATION_ENABLED:"false",GARMIN_DB:undefined},true),e=>e.status===503);
 });
@@ -225,7 +225,7 @@ test("production OAuth requires explicit reviewed environment; withdrawal can co
 test("production verification admits exactly two configured identities without preview expiry",async()=>{
   const digest=async id=>Array.from(await sha256(id),b=>b.toString(16).padStart(2,"0")).join("");
   const a=await digest("fixture-a"), b=await digest("fixture-b");
-  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",
+  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",
     GARMIN_PRODUCTION_ACCESS_MODE:"verification",GARMIN_VERIFICATION_ACCOUNT_SHA256S:a+","+b};
   assert.equal(requireReviewedOAuthAccess(e,1),null);
   assert.equal(requireReviewedOAuthAccess(e,2000000000),null);
@@ -244,4 +244,14 @@ test("Starter mode requires an explicitly reviewed positive connected-user limit
   for(const limit of [undefined,"0","1.5","-1","999999999999"]) assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:limit}),null);
   assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:"10"}).capacity,10);
   assert.equal(productionAccessSettings({...e,GARMIN_STARTER_USER_LIMIT:"10",GARMIN_STARTER_LAUNCH_REVIEWED:"false"}),null);
+});
+
+
+test("production OAuth requires recovery and valid retention review but withdrawal remains available",()=>{
+  const ready={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_REDIRECT_URI:"https://gamacoraggio.com/endurostrength/oauth/garmin/callback",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30"};
+  assert.equal(requireReviewedOAuthAccess(ready),null);
+  for(const change of [{GARMIN_RECOVERY_REVIEWED:undefined},{GARMIN_RETENTION_REVIEWED:"false"},{GARMIN_RETENTION_DAYS:"31"}]) {
+    assert.throws(()=>requireReviewedOAuthAccess({...ready,...change}),e=>e.status===503);
+    assert.doesNotThrow(()=>requireReady({...ready,...change,GARMIN_INTEGRATION_ENABLED:"false"},true));
+  }
 });

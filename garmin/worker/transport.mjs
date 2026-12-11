@@ -110,6 +110,7 @@ export function transportState(env) {
   if(env.GARMIN_DEPLOYMENT_ENVIRONMENT==="production"&&
     (env.GARMIN_PRODUCTION_INGRESS_REVIEWED!=="true"||
       env.GARMIN_RETENTION_REVIEWED!=="true"||env.GARMIN_QUEUE_RETENTION_REVIEWED!=="true"||
+      env.GARMIN_RECOVERY_REVIEWED!=="true"||
       !["bearer","source_network"].includes(env.GARMIN_AUTH_MODE)||
       env.GARMIN_PILOT_STAGE!==undefined||!productionAccessSettings(env))) return "not_configured";
   try { retentionPolicy(env); } catch { return "not_configured"; }

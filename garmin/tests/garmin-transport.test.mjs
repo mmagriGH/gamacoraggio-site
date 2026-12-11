@@ -262,9 +262,9 @@ test("retention replay filter preserves consent controls and refuses old summari
 });
 test("production ingress requires independent storage and queue retention review",()=>{
   const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
-    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true"};
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true"};
   assert.equal(transportState(reviewed),"ready");
-  for(const gate of ["GARMIN_PRODUCTION_INGRESS_REVIEWED","GARMIN_RETENTION_REVIEWED","GARMIN_QUEUE_RETENTION_REVIEWED"])
+  for(const gate of ["GARMIN_PRODUCTION_INGRESS_REVIEWED","GARMIN_RETENTION_REVIEWED","GARMIN_QUEUE_RETENTION_REVIEWED","GARMIN_RECOVERY_REVIEWED"])
     assert.equal(transportState({...reviewed,[gate]:"false"}),"not_configured");
   assert.equal(transportState({...reviewed,GARMIN_RETENTION_DAYS:"31"}),"not_configured");
 });
@@ -273,7 +273,7 @@ test("production ingress requires independent storage and queue retention review
 test("production daily projection requires explicit review and minimizes multi-account deliveries",async()=>{
   let sent;
   const reviewed={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10",GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
-    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",
     GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
   const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,
     unusedFixture:"x".repeat(180*1024)};
@@ -301,7 +301,7 @@ test("production verification uses two approved identities and never falls back 
   let sent=0;
   const e={...env,GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"verification",
     GARMIN_VERIFICATION_ACCOUNT_SHA256S:a+","+b,GARMIN_PRODUCTION_INGRESS_REVIEWED:"true",
-    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",
+    GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",GARMIN_QUEUE_RETENTION_REVIEWED:"true",GARMIN_RECOVERY_REVIEWED:"true",
     GARMIN_DELIVERY_QUEUE:{async send(){sent++;}}};
   assert.equal(transportState(e),"ready");
   const two={activities:[pilotActivity.activities[0],{...pilotActivity.activities[0],userId:"second_fixture"}]};

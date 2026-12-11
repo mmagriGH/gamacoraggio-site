@@ -105,7 +105,8 @@ export function requireReviewedOAuthAccess(env,now=currentSeconds()) {
   const pilot=requireOAuthPilot(env,now);
   if(pilot) return pilot;
   if(env.GARMIN_DEPLOYMENT_ENVIRONMENT!=="production"||
-    env.GARMIN_PRODUCTION_OAUTH_REVIEWED!=="true"||!productionAccessSettings(env))
+    env.GARMIN_PRODUCTION_OAUTH_REVIEWED!=="true"||!productionAccessSettings(env)||
+    env.GARMIN_RECOVERY_REVIEWED!=="true"||!retentionPolicy(env,now))
     throw new PublicError("Garmin production authorization is not enabled",503);
   return null;
 }
