@@ -1,0 +1,33 @@
+{
+  // Copy to wrangler.preview.local.jsonc and replace the placeholder DB ID.
+  // Separate from the root Pages project; never use a production binding here.
+  "name": "endurostrength-garmin-ingestion-preview",
+  "main": "transport.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+    "logs": {"enabled": false, "invocation_logs": false, "persist": false},
+    "traces": {"enabled": false, "persist": false}
+  },
+  // Retention cron is inert until explicit review and deployment.
+  "triggers": {"crons": ["0 * * * *"]},
+  "vars": {
+    "GARMIN_RETENTION_REVIEWED": "false",
+    "GARMIN_RETENTION_DAYS": "30",
+    "GARMIN_PUSH_ENABLED": "false",
+    "GARMIN_SECURITY_REVIEWED": "false",
+    "GARMIN_PAYLOAD_REVIEWED": "false",
+    "GARMIN_AUTH_MODE": "unconfirmed",
+    "GARMIN_INGRESS_REVIEWED": "false",
+    "GARMIN_COMPLIANCE_REVIEWED": "false",
+    "GARMIN_PROCESSOR_REVIEWED": "false",
+    "GARMIN_GRANULAR_CONSENT_ENABLED": "false"
+  },
+  "d1_databases": [{
+    "binding": "GARMIN_DB",
+    "database_name": "endurostrength-garmin-preview",
+    "database_id": "00000000-0000-0000-0000-000000000000"
+  }]
+}

@@ -1,0 +1,17 @@
+# Prevent accidental leaks of OAuth credentials and local D1 state.
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+.wrangler/
+node_modules/
+.DS_Store
+*.log
+
+# Local Worker deployment config; no secrets in version control.
+garmin/worker/wrangler.preview.local.jsonc
+
+# Production provisioning writes only local configuration, never credentials.
+garmin/worker/wrangler.production.local.jsonc
+garmin/worker/.production-build/
