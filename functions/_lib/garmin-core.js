@@ -80,9 +80,9 @@ export function productionAccessSettings(env) {
   if(env.GARMIN_PRODUCTION_ACCESS_MODE==="verification") {
     const raw=env.GARMIN_VERIFICATION_ACCOUNT_SHA256S;
     const digests=typeof raw==="string"?raw.split(","):[];
-    if(digests.length!==2||new Set(digests).size!==2||
+    if(digests.length<1||digests.length>2||new Set(digests).size!==digests.length||
       !digests.every(x=>/^[a-f0-9]{64}$/.test(x))) return null;
-    return {mode:"verification",capacity:2,digests};
+    return {mode:"verification",capacity:digests.length,digests};
   }
   if(env.GARMIN_PRODUCTION_ACCESS_MODE==="starter"&&env.GARMIN_STARTER_LAUNCH_REVIEWED==="true"&&
     /^[1-9][0-9]{0,8}$/.test(env.GARMIN_STARTER_USER_LIMIT||"")) {

@@ -233,11 +233,26 @@ test("production verification admits exactly two configured identities without p
   await requireProductionAccount(e,"fixture-a");
   await requireProductionAccount(e,"fixture-b");
   await assert.rejects(requireProductionAccount(e,"fixture-c"),err=>err.status===403);
-  for(const value of [a,a+","+a,a+","+b+",bad",""]) {
+  for(const value of [a+","+a,a+","+b+","+"c".repeat(64),a+","+b+",bad","",a+",",a.toUpperCase()]) {
     assert.equal(productionAccessSettings({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:value}),null);
   }
   assert.equal(reviewedGarminUses({...e,GARMIN_PLANNING_REVIEWED:"true",GARMIN_AI_REVIEWED:"true",
     GARMIN_MODEL_PROCESSOR_REVIEWED:"true"},{activityAllowed:true},null).aiAllowed,false);
+});
+test("single-account production verification is permanent, allowlisted and display-only",async()=>{
+  const a=Array.from(await sha256("fixture-a"),b=>b.toString(16).padStart(2,"0")).join("");
+  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_OAUTH_REVIEWED:"true",
+    GARMIN_RECOVERY_REVIEWED:"true",GARMIN_RETENTION_REVIEWED:"true",GARMIN_RETENTION_DAYS:"30",
+    GARMIN_PRODUCTION_ACCESS_MODE:"verification",GARMIN_VERIFICATION_ACCOUNT_SHA256S:a};
+  assert.deepEqual(productionAccessSettings(e),{mode:"verification",capacity:1,digests:[a]});
+  assert.equal(requireReviewedOAuthAccess(e,2000000000),null);
+  await requireProductionAccount(e,"fixture-a");
+  await assert.rejects(requireProductionAccount(e,"fixture-b"),err=>err.status===403);
+  assert.equal(productionAccessSettings({...e,GARMIN_DEPLOYMENT_ENVIRONMENT:"preview"}),null);
+  assert.throws(()=>requireReviewedOAuthAccess({...e,GARMIN_RECOVERY_REVIEWED:"false"}),err=>err.status===503);
+  assert.deepEqual(reviewedGarminUses({...e,GARMIN_PLANNING_REVIEWED:"true",GARMIN_AI_REVIEWED:"true",
+    GARMIN_MODEL_PROCESSOR_REVIEWED:"true"},{activityAllowed:true},null),
+    {planningAllowed:false,processorAllowed:false,aiAllowed:false});
 });
 test("Starter mode requires an explicitly reviewed positive connected-user limit",()=>{
   const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true"};
