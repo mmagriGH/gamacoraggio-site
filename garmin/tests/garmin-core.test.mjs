@@ -6,7 +6,7 @@ import {
   requireReady, deviceHash, authenticateWebhook, safePositiveNumber, callbackURL,
   garminAuthorized, GARMIN_USER_ID, GARMIN_PERMISSIONS, html, GARMIN_APP_RETURN, requireOAuthPilot, requireOAuthPilotAccount, requireReviewedOAuthAccess, productionAccessSettings, requireProductionAccount
 } from "../../functions/_lib/garmin-core.js";
-import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState,reviewedGarminUses} from "../../functions/_lib/garmin-handlers.js";
+import {trainingGuidance,normalizedActivity,deliverySummary,push,ingestionState,reviewedGarminUses,internalVerificationCoaching} from "../../functions/_lib/garmin-handlers.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", {value:webcrypto});
 const env = {
@@ -269,4 +269,20 @@ test("production OAuth requires recovery and valid retention review but withdraw
     assert.throws(()=>requireReviewedOAuthAccess({...ready,...change}),e=>e.status===503);
     assert.doesNotThrow(()=>requireReady({...ready,...change,GARMIN_INTEGRATION_ENABLED:"false"},true));
   }
+});
+
+test("internal coaching is opt-in, single-account production verification only, with independent AI kill switch",()=>{
+  const e={GARMIN_DEPLOYMENT_ENVIRONMENT:"production",GARMIN_PRODUCTION_ACCESS_MODE:"verification",
+    GARMIN_VERIFICATION_ACCOUNT_SHA256S:"a".repeat(64),GARMIN_INTERNAL_COACHING_ENABLED:"true",GARMIN_INTERNAL_AI_ENABLED:"true"};
+  const access={activityAllowed:true};
+  const closed={planningAllowed:false,aiAllowed:false,processorAllowed:false};
+  assert.deepEqual(internalVerificationCoaching(e,access,null),{planningAllowed:true,aiAllowed:true,processorAllowed:true});
+  assert.deepEqual(internalVerificationCoaching({...e,GARMIN_INTERNAL_COACHING_ENABLED:"false"},access,null),closed);
+  assert.deepEqual(internalVerificationCoaching({...e,GARMIN_INTERNAL_AI_ENABLED:"false"},access,null),{planningAllowed:true,aiAllowed:false,processorAllowed:false});
+  assert.deepEqual(internalVerificationCoaching({...e,GARMIN_VERIFICATION_ACCOUNT_SHA256S:e.GARMIN_VERIFICATION_ACCOUNT_SHA256S+","+"b".repeat(64)},access,null),closed);
+  assert.deepEqual(internalVerificationCoaching({...e,GARMIN_DEPLOYMENT_ENVIRONMENT:"preview"},access,null),closed);
+  assert.deepEqual(internalVerificationCoaching({...e,GARMIN_PRODUCTION_ACCESS_MODE:"starter",GARMIN_STARTER_LAUNCH_REVIEWED:"true",GARMIN_STARTER_USER_LIMIT:"10"},access,null),closed);
+  assert.deepEqual(internalVerificationCoaching(e,{activityAllowed:false},null),closed);
+  assert.deepEqual(internalVerificationCoaching(e,access,{stage:"wellness"}),closed);
+  assert.deepEqual(reviewedGarminUses(e,access,null),{planningAllowed:false,aiAllowed:false,processorAllowed:false});
 });
