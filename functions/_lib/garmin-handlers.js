@@ -299,6 +299,16 @@ export function reviewedGarminUses(env,access,pilot) {
   const aiAllowed=planningAllowed&&processorAllowed&&env.GARMIN_AI_REVIEWED==="true";
   return {planningAllowed,processorAllowed,aiAllowed};
 }
+// Owner-only internal acceptance. This is distinct from provider-reviewed
+// public use. It is never granted to preview, Starter or multiple accounts.
+// contextData has already authenticated and rechecked the linked account.
+export function internalVerificationCoaching(env,access,pilot) {
+  const policy=productionAccessSettings(env);
+  const enabled=!pilot&&policy?.mode==="verification"&&policy.capacity===1&&
+    env.GARMIN_INTERNAL_COACHING_ENABLED==="true"&&access.activityAllowed===true;
+  const ai=enabled&&env.GARMIN_INTERNAL_AI_ENABLED==="true";
+  return {planningAllowed:!!enabled,aiAllowed:!!ai,processorAllowed:!!ai};
+}
 export const contextData = context => run(context, async ({request,env}) => {
   requireReviewedOAuthAccess(env);
   const hash=await deviceHash(request);
@@ -347,7 +357,8 @@ export const contextData = context => run(context, async ({request,env}) => {
   const pilot=requireOAuthPilot(env);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
-    pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot)});
+    pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot),
+    internalVerificationCoaching:internalVerificationCoaching(env,access,pilot)});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   requireReviewedOAuthAccess(env);
