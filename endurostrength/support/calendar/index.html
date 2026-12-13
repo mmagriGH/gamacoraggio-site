@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="EnduroStrength 2.0 guide to calendar workout recognition, TrainingPeaks calendar subscriptions and EnduroPace race goals." />
+  <link rel="canonical" href="https://gamacoraggio.com/endurostrength/support/calendar/" />
+  <title>Calendar workouts &amp; training connections | EnduroStrength</title>
+  <link rel="stylesheet" href="../../../styles.css" />
+  <style>
+    .guide-table {overflow-x:auto;margin:20px 0}
+    table {width:100%;border-collapse:collapse;text-align:left;font-size:.94rem}
+    th,td {padding:12px;border-bottom:1px solid var(--line);vertical-align:top}
+    th {color:var(--accent-soft)}
+    .guide-nav {display:flex;gap:16px;flex-wrap:wrap;margin:24px 0}
+    .guide-nav a {text-decoration:underline}
+    h2 {margin-top:42px;scroll-margin-top:100px}
+    .guide-note {padding:16px 20px;background:var(--panel);border:1px solid var(--line);border-radius:14px}
+  </style>
+</head>
+<body>
+<header class="site-header"><div class="wrap nav">
+  <a class="brand" href="../../../" aria-label="GamaCoraggio home"><span class="brand-mark">GC</span><span>GamaCoraggio</span></a>
+  <nav><a href="../../">EnduroStrength</a><a href="../">Support</a><a href="../../privacy/">Privacy</a></nav>
+</div></header>
+<main><section class="section" style="padding-top:86px"><div class="wrap" style="max-width:960px">
+  <p class="eyebrow">ENDUROSTRENGTH · TRAINING GUIDE</p>
+  <h1 style="font-size:clamp(2.4rem,6vw,4rem)">Your endurance schedule,<br>made simpler.</h1>
+  <p class="lead">Review upcoming workouts and race goals before adding them to your strength plan.</p>
+  <p class="guide-note"><strong>Version 2.0 guide.</strong> These features require a compatible EnduroStrength 2.0 build. If you are using version 1.x, they may not yet be available.</p>
+  <nav class="guide-nav" aria-label="Guide sections"><a href="#recognition">Workout recognition</a><a href="#trainingpeaks">TrainingPeaks</a><a href="#enduropace">EnduroPace</a><a href="#privacy">Privacy</a></nav>
+  <div class="body-copy privacy-copy">
+  <h2 id="recognition">Supported workout titles</h2>
+  <p>Choose a dedicated workout calendar in EnduroStrength under More → Connections, or import a saved .ics file. Review the next 14 days. On-device recognition suggests sport, effort and duration using supported words in event titles and event start/end times.</p>
+  <div class="guide-table"><table>
+    <thead><tr><th scope="col">Calendar title</th><th scope="col">Sport</th><th scope="col">Suggested effort</th><th scope="col">Duration</th></tr></thead>
+    <tbody>
+      <tr><td>Easy Run – 45 min</td><td>Running</td><td>Easy</td><td>45 min</td></tr>
+      <tr><td>Recovery Ride – 30 min</td><td>Cycling</td><td>Recovery</td><td>30 min</td></tr>
+      <tr><td>Zone 2 Bike – 90 min</td><td>Cycling</td><td>Easy</td><td>90 min</td></tr>
+      <tr><td>VO2 Max Intervals</td><td>Review required</td><td>Hard</td><td>Event duration, if available</td></tr>
+      <tr><td>Tempo Run – 50 min</td><td>Running</td><td>Hard</td><td>50 min</td></tr>
+      <tr><td>Swim Technique</td><td>Swimming</td><td>Review required</td><td>Event duration, if available</td></tr>
+      <tr><td>Brick Workout</td><td>Review required (select the sports)</td><td>Review required</td><td>Event duration, if available</td></tr>
+      <tr><td>Workout B</td><td>Unknown</td><td>Review required</td><td>Event duration, if available</td></tr>
+    </tbody>
+  </table></div>
+  <p>These are suggestions, not measurements of your actual workout intensity. Supported effort words include recovery, easy, moderate, hard, tempo, threshold, VO2 max and zones 1–5. Mixed or conflicting terms, multiple workouts on a day and uncertain titles require manual review. An empty day is not automatically rest.</p>
+  <h3>Do I need duration in the title?</h3>
+  <p>No. An event titled <strong>Easy Run</strong> scheduled from 7:00 to 7:45 AM can show 45 minutes. A title such as <strong>Easy Run – 45 min</strong> can also supply duration. If both sources agree, the app shows the same duration; if they disagree, review is required. All-day events without a duration in the title have no suggested duration.</p>
+  <p>Duration is currently shown for review. Your confirmed plan stores daily sport and effort, not individual workout duration. Accept suggestions before confirming your plan. Existing confirmed days are not overwritten. Saved .ics imports are one-time previews and do not expand recurrence rules; use a subscribed Apple Calendar for recurring events.</p>
+  <h2 id="trainingpeaks">TrainingPeaks via Apple Calendar</h2>
+  <p>Direct TrainingPeaks partner access is not currently available. TrainingPeaks Premium athletes can use the calendar subscription supplied by TrainingPeaks.</p>
+  <ol>
+    <li>On the TrainingPeaks website, open your account settings and find Calendar.</li>
+    <li>Copy your private calendar subscription URL. Keep it private.</li>
+    <li>Subscribe to that URL in Apple Calendar on your iPhone or another device using the same calendar account.</li>
+    <li>In EnduroStrength, open More → Connections → TrainingPeaks → Review Apple Calendar, grant calendar access and select your dedicated training calendar.</li>
+    <li>Review events and confirm only the days you want to add to your Plan.</li>
+  </ol>
+  <p>Calendar updates depend on the subscription refresh schedule and may take up to 24 hours. This is not direct API sync or a two-way connection. EnduroStrength does not edit TrainingPeaks events or read structured workout steps, power targets or heart-rate targets through this method.</p>
+  <p><a href="https://help.trainingpeaks.com/hc/en-us/articles/204072184-Sync-your-calendar">Official TrainingPeaks calendar instructions</a></p>
+  <h2 id="enduropace">EnduroPace race goals</h2>
+  <p>Automatic race-goal sharing requires compatible versions of both apps on the same iPhone and permission in both apps. The EnduroStrength receiver is prepared; the compatible EnduroPace sender must also be available and enabled. If no shared goals are received, check your EnduroPace version and sharing settings. Manual race entry in Plan remains available. Where supported, you can also copy race goals from EnduroPace and paste them into EnduroStrength.</p>
+  <p>Race goals are reviewed before dates become protected race days. Confirmed dates are not overwritten. This is not automatic transfer of workouts or health records.</p>
+  <h2 id="privacy">Your calendar stays under your control</h2>
+  <p>Calendar recognition is optional and happens on your iPhone. EnduroStrength reads event titles and times from selected calendars for preview; it does not use calendar notes, upload raw event titles, or change your original events. Only your confirmed training choices are saved to Plan. You can manage calendar permission in iPhone Settings.</p>
+  <p><a href="../../privacy/">EnduroStrength Privacy Policy</a> · <a href="../">Support &amp; FAQ</a></p>
+  </div>
+</div></section></main>
+<footer><div class="wrap footer-row"><span>&copy; 2026 GamaCoraggio LLC. All rights reserved.</span><div><a href="../../">EnduroStrength</a><a href="../../privacy/">Privacy</a><a href="../../terms/">Terms</a></div></div></footer>
+</body></html>
