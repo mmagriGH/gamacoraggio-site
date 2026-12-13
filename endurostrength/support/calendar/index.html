@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="EnduroStrength 2.0 training calendar setup for Apple, Google, Outlook, Intervals.icu and TrainingPeaks." />
+  <link rel="canonical" href="https://gamacoraggio.com/endurostrength/support/calendar/" />
+  <title>Training Calendars | EnduroStrength Support</title>
+  <link rel="stylesheet" href="../../../styles.css" />
+  <style>h2[id]{scroll-margin-top:100px}.calendar-examples{overflow-x:auto}.calendar-examples table{border-collapse:collapse;width:100%}.calendar-examples th,.calendar-examples td{text-align:left;padding:.7rem;border-bottom:1px solid #8885;vertical-align:top}</style>
+</head>
+<body>
+<header class="site-header"><div class="wrap nav"><a class="brand" href="../../../"><span class="brand-mark">GC</span><span>GamaCoraggio</span></a><nav><a href="../../">EnduroStrength</a><a href="../">Support</a><a href="../../privacy/">Privacy</a></nav></div></header>
+<main><section class="section" style="padding-top:86px"><div class="wrap" style="max-width:880px">
+<p class="eyebrow">ENDUROSTRENGTH · 2.0 SETUP GUIDE</p>
+<h1>Connect your training calendar</h1>
+<p class="lead">Set up a dedicated endurance calendar once, then review only workouts that need clarification.</p>
+<p>This guide describes the upcoming version 2.0 functionality. Calendar compatibility is subject to device validation and provider availability.</p>
+<div class="body-copy privacy-copy">
+<p><a href="#apple">Apple / iCloud</a> · <a href="#google">Google</a> · <a href="#outlook">Outlook</a> · <a href="#intervals">Intervals.icu</a> · <a href="#trainingpeaks">TrainingPeaks</a> · <a href="#recognition">Workout titles</a></p>
+<h2 id="apple">Apple / iCloud Calendar</h2>
+<ol><li>Create or choose a dedicated calendar in the iPhone Calendar app.</li><li>In EnduroStrength, open More → Connections → Training Calendars.</li><li>Connect, grant calendar access and select only the calendar containing your planned endurance workouts.</li></ol>
+<p>Recognized, non-conflicting days are synchronized into your training plan. Review ambiguous workouts and conflicts with manual training in the app.</p>
+<h2 id="google">Google Calendar</h2>
+<p>Add your Google account in iPhone Settings → Apps → Calendar → Calendar Accounts. Enable Calendars, verify the training calendar appears in Apple's Calendar app, then select it in EnduroStrength. No separate Google login is required inside EnduroStrength.</p>
+<h2 id="outlook">Outlook / Microsoft Exchange</h2>
+<p>Add your Outlook.com or Exchange account through the same iPhone Calendar Accounts settings. Turn on calendar synchronization, then choose the dedicated training calendar in EnduroStrength. Your organization may restrict access; a calendar visible only in the Outlook app may not be available to EnduroStrength.</p>
+<h2 id="intervals">Intervals.icu</h2>
+<ol><li>Open your own Intervals.icu training calendar in a browser.</li><li>Use the calendar options to export a subscription URL. See the <a href="https://forum.intervals.icu/t/export-your-intervals-icu-calendar/576">Intervals.icu calendar export guide</a>.</li><li>Follow the <a href="#subscriptions">subscription instructions below</a> and choose the resulting calendar in EnduroStrength.</li></ol>
+<p>Use only a calendar of your own planned workouts that you are authorized to use. Do not import completed activity feeds or restricted data from other providers. Direct Intervals.icu API access is not available in this release.</p>
+<h2 id="trainingpeaks">TrainingPeaks</h2>
+<p>TrainingPeaks Premium includes calendar subscriptions. In the TrainingPeaks website, open account settings and locate Calendar Sync. Copy the subscription URL and add it to iPhone Calendar as described below. See the <a href="https://help.trainingpeaks.com/hc/en-us/articles/204072184-Sync-your-calendar">official TrainingPeaks calendar instructions</a>. Changes may take up to 24 hours to appear. Direct TrainingPeaks API access is not available.</p>
+<h2 id="subscriptions">Other subscribed calendars</h2>
+<p>In the iPhone Calendar app, open Calendars, choose Add Calendar and Add Subscription Calendar, and enter your provider's subscription URL. Alternatively, use the subscribed-calendar option in iPhone Calendar Accounts. Verify that future training events appear, then select the calendar in EnduroStrength.</p>
+<p>A live subscription is different from downloading a single .ics file. It can receive future edits without importing again. Keep private subscription URLs confidential; never send them to support. EnduroStrength does not need the URL itself.</p>
+<p>See <a href="https://support.apple.com/guide/iphone/use-multiple-calendars-iph3d1110d4/ios">Apple's calendar setup guide</a>.</p>
+<h2 id="recognition">Supported workout titles</h2>
+<p>Use a clear sport, effort and total duration. For timed events, the calendar start and end can supply duration instead. All-day entries need an explicit duration for automatic recognition. Conflicting times, multiple intensity labels or missing fields require review.</p>
+<div class="calendar-examples"><table><thead><tr><th>Example</th><th>Proposed result</th></tr></thead><tbody>
+<tr><td>Easy Run – 45 min</td><td>Running · Easy · 45 min</td></tr>
+<tr><td>Recovery Ride – 30 min</td><td>Cycling · Recovery · 30 min</td></tr>
+<tr><td>Zone 2 Bike – 90 min</td><td>Cycling · Easy · 90 min</td></tr>
+<tr><td>Aerobic ride 1h 30m</td><td>Cycling · Easy · 90 min</td></tr>
+<tr><td>Tempo Run – 50 min</td><td>Running · Hard · 50 min</td></tr>
+<tr><td>VO2 Max Intervals</td><td>Review sport and duration</td></tr>
+<tr><td>Swim Technique</td><td>Review effort and duration if missing</td></tr>
+<tr><td>Swim 30 min (60-minute event)</td><td>Review duration mismatch</td></tr>
+<tr><td>Brick Workout / Workout B</td><td>Review training details</td></tr>
+</tbody></table></div>
+<p>Use one primary calendar if possible. Exact mirrored events can be deduplicated; overlapping or differently named entries may require review. Race goals and manual overrides remain protected from automatic changes.</p>
+<h2 id="enduropace">EnduroPace race goals</h2>
+<p>Race-goal sharing requires a compatible EnduroPace update. Until available, enter race dates in Plan. Race goals are distinct from calendar workout synchronization.</p>
+<h2>Sync timing and privacy</h2>
+<p>EnduroStrength checks the next 14 days while active and on app return. Provider and iOS refresh delays apply; this is not a real-time background connection. Calendar events are read from selected calendars, not edited or uploaded by the app. Only eligible planned training summaries influence strength scheduling. Do not select personal calendars, private appointments, or data that you lack permission to use. Manual planning remains available. Review <a href="../../privacy/">privacy information</a>.</p>
+</div></div></section></main>
+<footer><div class="wrap footer-row"><span>&copy; 2026 GamaCoraggio LLC. All rights reserved.</span><div><a href="../../">EnduroStrength</a><a href="../">Support</a></div></div></footer>
+</body></html>
