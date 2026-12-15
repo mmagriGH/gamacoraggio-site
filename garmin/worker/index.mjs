@@ -102,6 +102,41 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
   // approved. Missing/malformed notices clear all grants.
   for(const {kind,id,remaining} of events.controls) {
     blocked.add(id);
+    // A complete, well-formed notification covering both configured export
+    // scopes is not evidence of withdrawal unless an existing grant is absent.
+    // It must NEVER add grants or reanimate a previously invalidated flow.
+    // No timestamp or connection update on the no-op path: OAuth independently
+    // verifies identity and permissions, and retains its original commit fence.
+    // Keep the existing granular-consent path and all withdrawal paths intact.
+    if(kind==="userPermissionsChange"&&!granular&&
+       typeof permissions.activities==="string"&&permissions.activities.length>0&&
+       typeof permissions.dailies==="string"&&permissions.dailies.length>0&&
+       remaining.includes(permissions.activities)&&remaining.includes(permissions.dailies)) {
+      // Decide inside the D1 transaction, not from a stale JavaScript read.
+      // Non-array or malformed stored grants are conservatively quarantined.
+      // All guarded deletes precede the grant update so the predicate is stable.
+      const guard=` AND EXISTS (SELECT 1 FROM garmin_connections c WHERE c.garmin_user_id=? AND
+        CASE WHEN json_valid(c.permissions_json) THEN
+          CASE WHEN json_type(c.permissions_json)='array' THEN
+            (SELECT COUNT(*) FROM json_each(c.permissions_json))>100 OR
+            EXISTS (SELECT 1 FROM json_each(c.permissions_json) p WHERE p.type<>'text'
+              OR length(p.value)<1 OR length(p.value)>80 OR p.value GLOB '*[^A-Z0-9_]*'
+              OR p.value NOT IN (SELECT value FROM json_each(?)))
+          ELSE 1 END
+        ELSE 1 END)`;
+      const args=[id,JSON.stringify(remaining)];
+      const result=await db.batch([
+        await invalidateAccountFlows(db,id,guard,args),
+        db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?"+guard).bind(id,...args),
+        db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,...args),
+        db.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?"+guard).bind(id,...args)
+      ]);
+      if(result.some(r=>r.success===false)) throw new Error("Permission control transaction failed");
+      const changed=Number(result[3]?.meta?.changes??0)>0;
+      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:changed?"full_notice_prior_grant_removed":"full_notice_no_withdrawal",invalidated:Number(result[0]?.meta?.changes??0),activityListed:remaining.includes(permissions.activities),healthListed:remaining.includes(permissions.dailies),permissionCount:remaining.length}));
+      consentEvents++;
+      continue;
+    }
     const invalidate=await invalidateAccountFlows(db,id);
     if(kind==="userPermissionsChange"&&granular&&remaining.length>0) {
       // Intersect inside the atomic write, not a read/modify/write snapshot.
@@ -120,7 +155,7 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
       const result=await db.batch([invalidate,db.prepare(intersection).bind(JSON.stringify(remaining),id),
         removeUnlessGranted("garmin_activities").bind(id,id,id,permissions.activities),
         removeUnlessGranted("garmin_health").bind(id,id,id,permissions.dailies)]);
-      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:"permission_change",invalidated:Number(result[0]?.meta?.changes??0)}));
+      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:"permission_change",invalidated:Number(result[0]?.meta?.changes??0),activityListed:remaining.includes(permissions.activities),healthListed:remaining.includes(permissions.dailies),permissionCount:remaining.length}));
     } else {
       // A deregistration already queued before a newer connection boundary
       // cannot safely establish that the newer credentials were deregistered.
@@ -134,7 +169,7 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
       const result=await db.batch([invalidate,...mutations,
         db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
         db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
-      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:kind==="deregistrations"?"deregistration":"permission_change",invalidated:Number(result[0]?.meta?.changes??0)}));
+      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:kind==="deregistrations"?"deregistration":"permission_change",invalidated:Number(result[0]?.meta?.changes??0),activityListed:remaining.includes(permissions.activities),healthListed:remaining.includes(permissions.dailies),permissionCount:remaining.length}));
     }
     consentEvents++;
   }

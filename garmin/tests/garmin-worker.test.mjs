@@ -640,3 +640,114 @@ test('provider withdrawal before first link invalidates unidentified OAuth flow'
   const response=await callback({request:new Request('https://fixture.invalid/callback?state='+state+'&code=fixture_code'),env:f.env});
   assert.equal(response.status,409);assert.equal(f.count('garmin_connections'),0);assert.equal(f.count('garmin_oauth_flows'),0);
 });
+
+
+// Full-permission notification during OAuth: provider notice alone is never
+// authority to grant access. Reproduce production (granular consent disabled).
+const fullNotice=()=>validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_ACTIVITY","FIXTURE_HEALTH"]}]});
+const pendingFlow=(f,state='pending')=>f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,'new_device','fixture',Math.floor(Date.now()/1000)+600);
+
+test("full export notice does not clear an existing grant, data, timestamp or pending flow",async t=>{
+  const f=fixture(t);
+  pendingFlow(f);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  const before=f.sql.prepare("SELECT * FROM garmin_connections").get();
+  for(let i=0;i<2;i++) await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+  assert.deepEqual(f.sql.prepare("SELECT * FROM garmin_connections").get(),before);
+  assert.equal(f.count("garmin_oauth_flows"),1);
+  assert.equal(f.count("garmin_activities"),1);
+});
+
+test("full export notice on first link or quarantined link cannot add grants",async t=>{
+  const f=fixture(t);
+  pendingFlow(f);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json='[]'").run();
+  const before=f.sql.prepare("SELECT * FROM garmin_connections").get();
+  await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+  assert.deepEqual(f.sql.prepare("SELECT * FROM garmin_connections").get(),before);
+  assert.equal(f.count("garmin_oauth_flows"),1);
+  assert.equal((await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes)).ignored,1);
+  f.sql.prepare("DELETE FROM garmin_connections").run();
+  await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+  assert.equal(f.count("garmin_connections"),0);
+  assert.equal(f.count("garmin_oauth_flows"),1);
+});
+
+test("full export notice still quarantines if another prior grant was removed",async t=>{
+  const f=fixture(t);
+  pendingFlow(f);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run(JSON.stringify(["FIXTURE_ACTIVITY","FIXTURE_HEALTH","FIXTURE_EXTRA"]));
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+  assert.equal(f.count("garmin_oauth_flows"),0);
+  assert.equal(f.count("garmin_activities"),0);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+});
+
+test("partial and malformed permission notices still invalidate; late full notice cannot restore",async t=>{
+  const f=fixture(t);
+  for(const remaining of [["FIXTURE_ACTIVITY"],[],["FIXTURE_ACTIVITY","FIXTURE_HEALTH",true]]) {
+    f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run(grant);
+    pendingFlow(f);
+    await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id,permissions:remaining}]}),scopes,null,false);
+    assert.equal(f.count("garmin_oauth_flows"),0);
+    await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+    assert.equal(f.count("garmin_oauth_flows"),0);
+    assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+  }
+});
+
+test("full export notice cannot exempt malformed stored grants from quarantine",async t=>{
+  const f=fixture(t);
+  for(const raw of ["not-json",'{}','[null]','["INVALID-SCOPE"]']) {
+    f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run(raw);
+    pendingFlow(f);
+    await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+    assert.equal(f.count("garmin_oauth_flows"),0);
+    assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,"[]");
+  }
+});
+
+test("migration callback survives full notices before and during fresh permission lookup",async t=>{
+  const f=await authorizedFixture(t),state="N".repeat(43),now=Math.floor(Date.now()/1000);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=?").run(now-30);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,'new_device',await seal(f.env,"transfer:"+"v".repeat(86)),now+600);
+  await ingest(f.env.GARMIN_DB,fullNotice(),scopes,now,false);
+  const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
+  let calls=0;
+  globalThis.fetch=async()=>{
+    calls++;
+    if(calls===1)return Response.json({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600});
+    if(calls===2)return Response.json({userId:id});
+    if(calls===3){await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);return Response.json({permissions:["FIXTURE_ACTIVITY","FIXTURE_HEALTH"]});}
+    throw Error("Unexpected provider request");
+  };
+  const response=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
+  assert.equal(response.status,200);assert.equal(calls,3);
+  const rows=f.sql.prepare("SELECT device_hash,permissions_json FROM garmin_connections").all();
+  assert.equal(rows.length,1);assert.equal(rows[0].device_hash,"new_device");assert.equal(rows[0].permissions_json,grant);
+  // A duplicate full notice after commit must not undo the newly verified link.
+  await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+  assert.deepEqual(f.sql.prepare("SELECT device_hash,permissions_json FROM garmin_connections").all(),rows);
+});
+
+test("actual withdrawal during callback remains a fence even if followed by a full notice",async t=>{
+  const f=await authorizedFixture(t),state="Q".repeat(43),now=Math.floor(Date.now()/1000);
+  f.sql.prepare("UPDATE garmin_connections SET updated_at=?").run(now-30);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,'new_device',await seal(f.env,"transfer:"+"v".repeat(86)),now+600);
+  const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
+  let calls=0;
+  globalThis.fetch=async()=>{
+    calls++;
+    if(calls===1)return Response.json({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600});
+    if(calls===2)return Response.json({userId:id});
+    await ingest(f.env.GARMIN_DB,validate({userPermissionsChange:[{userId:id,permissions:["FIXTURE_ACTIVITY"]}]}),scopes,null,false);
+    await ingest(f.env.GARMIN_DB,fullNotice(),scopes,null,false);
+    return Response.json({permissions:["FIXTURE_ACTIVITY","FIXTURE_HEALTH"]});
+  };
+  const response=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
+  assert.equal(response.status,409);assert.equal(calls,3);
+  assert.equal(f.count("garmin_oauth_flows"),0);
+  const rows=f.sql.prepare("SELECT device_hash,permissions_json FROM garmin_connections").all();
+  assert.equal(rows.length,1);assert.equal(rows[0].device_hash,f.hash);assert.equal(rows[0].permissions_json,"[]");
+});
