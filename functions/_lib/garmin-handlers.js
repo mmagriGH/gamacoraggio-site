@@ -39,19 +39,38 @@ export const start = context => run(context, async ({request,env}) => {
     client_id:env.GARMIN_CLIENT_ID,response_type:"code",code_challenge:await pkceChallenge(verifier),
     code_challenge_method:"S256",redirect_uri:callbackURL(env),state
   }).toString();
+  oauthDiagnostic("start",transfer?"transfer_started":"link_started");
   return json({authorizationURL:url.toString(),expiresIn:600,transferAccepted:transfer});
 });
+// Diagnostics contain only a fixed stage/outcome, never request or account data.
+export function oauthFlowOutcome(flow, now) {
+  if (!flow) return "missing_or_invalidated";
+  if (flow.expires_at < now) return "expired";
+  if (flow.consumed_at != null) return "already_consumed";
+  return "ready";
+}
+function oauthDiagnostic(stage, outcome) {
+  console.info(JSON.stringify({event:"garmin_oauth",stage,outcome}));
+}
 export const callback = context => run(context, async ({request,env}) => {
   requireReviewedOAuthAccess(env);
   const args=new URL(request.url).searchParams;
   const state=args.get("state") || "";
   if(!/^[A-Za-z0-9_-]{43}$/.test(state)) throw new PublicError("Invalid authorization state",400);
   const flow=await env.GARMIN_DB.prepare("SELECT * FROM garmin_oauth_flows WHERE state=?").bind(state).first();
-  if(!flow||flow.expires_at<currentSeconds()||flow.consumed_at) throw new PublicError("This Garmin sign-in session expired. Please start again.",400);
+  const outcome=oauthFlowOutcome(flow,currentSeconds());
+  oauthDiagnostic("callback_lookup",outcome);
+  if(outcome==="expired") throw new PublicError("This Garmin sign-in session expired. Open EnduroStrength to try again.",400);
+  if(outcome==="missing_or_invalidated") throw new PublicError("Garmin sign-in could not be completed. Open EnduroStrength to check your connection or start again.",400);
+  if(outcome==="already_consumed") throw new PublicError("This Garmin sign-in was already processed or is still being checked. Open EnduroStrength to check your connection.",409);
   const consumedAt=currentSeconds();
   const consumed=await env.GARMIN_DB.prepare("UPDATE garmin_oauth_flows SET consumed_at=? WHERE state=? AND consumed_at IS NULL AND expires_at>=?")
     .bind(consumedAt,state,consumedAt).run();
-  if(consumed.meta.changes!==1) throw new PublicError("This sign-in session was already used.",400);
+  if(consumed.meta.changes!==1) {
+    oauthDiagnostic("callback_claim","claim_rejected");
+    throw new PublicError("This Garmin sign-in could not be claimed. Open EnduroStrength to check your connection or try again.",409);
+  }
+  oauthDiagnostic("callback_claim","claimed");
   if(args.has("error")) return html("Garmin authorization was declined. No data was imported.");
   const code=args.get("code");
   if(!code||code.length>2048) throw new PublicError("Authorization code missing",400);
@@ -79,6 +98,7 @@ export const callback = context => run(context, async ({request,env}) => {
     refreshExpires:token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
     now,capacity
   });
+  oauthDiagnostic("callback_commit","linked");
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
@@ -145,6 +165,7 @@ export const verifyAuthorization = context => run(context, async ({request,env})
       env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,id,expected),
       env.GARMIN_DB.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?"+guard).bind(id,id,expected)
     ]);
+    oauthDiagnostic("verification_quarantine",Number(result[0]?.meta?.changes??0)>0?"flows_invalidated":"no_flows_invalidated");
     const last=result[result.length-1];
     if(Number(last?.meta?.changes??last?.changes)!==before.length)
       throw new PublicError("Garmin connection changed during verification; check again",409);

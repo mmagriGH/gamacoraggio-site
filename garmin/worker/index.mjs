@@ -117,9 +117,10 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
             (SELECT DISTINCT value FROM grants WHERE value IN (SELECT value FROM json_each(?)) ORDER BY value))
           END), updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?`;
       const removeUnlessGranted=table=>db.prepare("DELETE FROM "+table+" WHERE garmin_user_id=? AND (NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR EXISTS (SELECT 1 FROM garmin_connections c WHERE c.garmin_user_id=? AND NOT EXISTS (SELECT 1 FROM json_each(c.permissions_json) WHERE value=?)))");
-      await db.batch([invalidate,db.prepare(intersection).bind(JSON.stringify(remaining),id),
+      const result=await db.batch([invalidate,db.prepare(intersection).bind(JSON.stringify(remaining),id),
         removeUnlessGranted("garmin_activities").bind(id,id,id,permissions.activities),
         removeUnlessGranted("garmin_health").bind(id,id,id,permissions.dailies)]);
+      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:"permission_change",invalidated:Number(result[0]?.meta?.changes??0)}));
     } else {
       // A deregistration already queued before a newer connection boundary
       // cannot safely establish that the newer credentials were deregistered.
@@ -130,9 +131,10 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
       const mutations=kind!=="deregistrations"?[clear]:receivedAt===null
         ? [db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?").bind(id)]
         : [db.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=? AND NOT EXISTS (SELECT 1 FROM garmin_connections c WHERE c.garmin_user_id=? AND c.updated_at>=?)").bind(id,id,receivedAt),clear];
-      await db.batch([invalidate,...mutations,
+      const result=await db.batch([invalidate,...mutations,
         db.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
         db.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)]);
+      console.info(JSON.stringify({event:"garmin_oauth",stage:"provider_control",outcome:kind==="deregistrations"?"deregistration":"permission_change",invalidated:Number(result[0]?.meta?.changes??0)}));
     }
     consentEvents++;
   }
