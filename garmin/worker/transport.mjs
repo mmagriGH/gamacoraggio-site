@@ -183,11 +183,38 @@ export function retainedGarminEvents(events,env,receivedAt,now=currentSeconds())
   return {controls:events.controls,data};
 }
 
+// Only bounded counts and fixed labels are logged. No identifiers, URLs,
+// timestamps from payloads, measurements, raw payloads or exception text.
+const diagnosticKinds=["activities","dailies","sleeps","normalizedHRV","deregistrations","userPermissionsChange","other"];
+const diagnosticKind=kind=>diagnosticKinds.includes(kind)?kind:"other";
+function countEvents(events) {
+  const counts={};
+  for(const {kind} of [...events.controls,...events.data]) {
+    const key=diagnosticKind(kind);
+    counts[key]=(counts[key]??0)+1;
+  }
+  return counts;
+}
+function countEnvelope(payload,env) {
+  const counts={};
+  const hrv=configuredHRVMapping(env);
+  for(const [kind,items] of Object.entries(payload)) {
+    const key=diagnosticKind(hrv&&kind===hrv.group?"normalizedHRV":kind);
+    if(Array.isArray(items)) counts[key]=(counts[key]??0)+items.length;
+  }
+  return counts;
+}
+function deliveryLog(fields) {
+  // Logging must never affect acknowledgement, retry or storage decisions.
+  try { console.info(JSON.stringify({event:"garmin_ingestion",...fields})); } catch {}
+}
+
 export default {
   async scheduled(_controller,env) {
     await pruneExpiredGarminRecords(env);
   },
   async fetch(request,env) {
+    let stage="route", authenticated=false, counts;
     try {
       const url=new URL(request.url);
       if(url.search||url.hash) throw new PublicError("Unauthorized",401);
@@ -196,21 +223,29 @@ export default {
       if(request.method!=="POST") throw new PublicError("Method not allowed",405);
       // Fence against consent changes during authentication or a slow upload.
       const receivedAt=currentSeconds();
+      stage="source_authentication";
       await verifySource(request,env);
+      authenticated=true;
+      stage="readiness";
       if(transportState(env)!=="ready") throw new PublicError("Ingestion disabled",503);
+      stage="read_body";
       let body;
       const allowLargeDaily=allowDailyProjection(env);
       try {body=await readBounded(request,allowLargeDaily?MAX_DAILY_BODY:MAX_BODY);} catch(e) {if(e instanceof PublicError) throw e; throw new PublicError("Invalid request body",400);}
+      stage="parse_envelope";
       let parsed;
       try {parsed=JSON.parse(body);} catch {throw new PublicError("Malformed JSON",400);}
       if(!parsed||typeof parsed!=="object"||Array.isArray(parsed)||!Object.keys(parsed).length||
         Object.values(parsed).some(x=>!Array.isArray(x))) throw new PublicError("Invalid envelope",400);
+      counts=countEnvelope(parsed,env);
+      stage="payload_validation";
       const dailyOnly=Object.keys(parsed).length===1&&Array.isArray(parsed.dailies);
       if(new TextEncoder().encode(body).byteLength>MAX_BODY&&!(allowLargeDaily&&dailyOnly))
         throw new PublicError("Payload too large",413);
       // Validate the entire delivery and enforce account and category scope
       // before discarding fields. No partial acknowledgement of foreign or
       // malformed events. The original payload is never persisted for dailies.
+      stage="delivery_scope";
       const events=await checkDeliveryScope(parsed,env);
       if(allowLargeDaily&&dailyOnly) {
         // Production has no single-account pilot allowlist. Validate the
@@ -227,29 +262,50 @@ export default {
       // Encrypt independently of OAuth keys and await durable queue receipt.
       const envelope=JSON.stringify({receivedAt,payload:parsed});
       if(new TextEncoder().encode(envelope).byteLength>MAX_BODY+128) throw new PublicError("Payload too large",413);
+      stage="queue_send";
       const sealed=await seal(queueCrypto(env),envelope);
       await env.GARMIN_DELIVERY_QUEUE.send({version:2,sealed});
+      deliveryLog({stage:"ingress",outcome:"queued",received:counts});
       return json({received:true});
-    } catch(e) {return handleError(e);}
+    } catch(e) {
+      const response=handleError(e);
+      // Do not log untrusted unauthenticated request contents.
+      if(authenticated) deliveryLog({stage:"ingress",outcome:"rejected",at:stage,httpStatus:response.status,...(counts?{received:counts}:{})});
+      return response;
+    }
   },
   async queue(batch,env) {
     for(const message of batch.messages) {
+      let stage="readiness";
       try {
-        if(transportState(env)!=="ready") {message.retry();continue;}
+        if(transportState(env)!=="ready") {deliveryLog({stage:"queue",outcome:"retry",at:stage});message.retry();continue;}
+        stage="decode";
         if(message.body?.version!==2||typeof message.body.sealed!=="string") throw Error("Invalid message");
         const body=JSON.parse(await unseal(queueCrypto(env),message.body.sealed));
         const now=currentSeconds();
         // Do not automatically replay old or unversioned envelopes. Expired
         // control events also require operator review, not silent acknowledgement.
         if(!Number.isSafeInteger(body.receivedAt)||body.receivedAt<=0||body.receivedAt>now||now-body.receivedAt>86400) throw Error("Expired or invalid receipt");
+        stage="delivery_scope";
         await checkDeliveryScope(body.payload,env);
+        stage="validate";
         const events=validate(body.payload,configuredHRVMapping(env));
+        stage="retention";
         const retained=retainedGarminEvents(events,env,body.receivedAt,now);
-        await ingest(env.GARMIN_DB,retained,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true");
+        const received=countEvents(events), eligible=countEvents(retained), byCategory={};
+        stage="ingest";
+        const result=await ingest(env.GARMIN_DB,retained,permissions(env),body.receivedAt,env.GARMIN_GRANULAR_CONSENT_ENABLED==="true",(kind,outcome)=>{
+          const key=diagnosticKind(kind);
+          const bucket=byCategory[key]??(byCategory[key]={});
+          bucket[outcome]=(bucket[outcome]??0)+1;
+        });
+        stage="ack";
         message.ack();
+        deliveryLog({stage:"queue",outcome:"processed",received,eligible,byCategory,...result});
       } catch {
         // Queue retry/DLQ policy handles failures. Never log bodies or errors
         // carrying external data. Review retention and deletion before live use.
+        deliveryLog({stage:"queue",outcome:"retry",at:stage});
         message.retry();
       }
     }

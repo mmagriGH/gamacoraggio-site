@@ -91,11 +91,14 @@ export function validate(payload,hrvMapping=null) {
   return {controls,data};
 }
 
-export async function ingest(db,events,permissions,receivedAt=null,granular=false) {
+export async function ingest(db,events,permissions,receivedAt=null,granular=false,observe=null) {
   // Queued deliveries carry an authenticated receipt timestamp in seconds.
   // A same-second consent change is ambiguous: deny rather than restore data.
   if(receivedAt!==null&&(!Number.isSafeInteger(receivedAt)||receivedAt<=0||receivedAt>currentSeconds())) throw new Error("Invalid delivery receipt");
   let accepted=0, ignored=0, consentEvents=0;
+  // Internal observer receives fixed category/reason labels, never event data.
+  const report=(kind,outcome)=>{if(observe) observe(kind,outcome);};
+  const ignore=(kind,outcome)=>{ignored++;report(kind,outcome);};
   const blocked=new Set();
   // A notice can remove an existing verified grant but never add one.
   // The intersection path is separately gated until provider semantics are
@@ -174,14 +177,16 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
     consentEvents++;
   }
   for(const {kind,id,item} of events.data) {
-    if(blocked.has(id)) {ignored++;continue;}
+    if(blocked.has(id)) {ignore(kind,"control_in_same_delivery");continue;}
     const rows=(await db.prepare("SELECT permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=?").bind(id).all()).results||[];
     // If installations disagree, deny the event until permissions are refreshed.
-    if(!rows.length||!rows.every(row=>hasPermission(row.permissions_json,permissions[kind])&&(receivedAt===null||row.updated_at<receivedAt))) {ignored++;continue;}
+    if(!rows.length) {ignore(kind,"no_connection");continue;}
+    if(!rows.every(row=>hasPermission(row.permissions_json,permissions[kind]))) {ignore(kind,"permission_missing");continue;}
+    if(receivedAt!==null&&!rows.every(row=>row.updated_at<receivedAt)) {ignore(kind,"receipt_before_or_at_connection_boundary");continue;}
     // Check the permission snapshots again inside the write, so a concurrent
     // revoke or change cannot leave newly imported records behind.
     const grant=rows[0].permissions_json;
-    if(!rows.every(row=>row.permissions_json===grant)) {ignored++;continue;}
+    if(!rows.every(row=>row.permissions_json===grant)) {ignore(kind,"grant_snapshot_disagreement");continue;}
     const guard=" WHERE EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND permissions_json=?) AND NOT EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND (permissions_json<>?"+(receivedAt===null?"":" OR updated_at>=?")+")) ";
     const guardArgs=[id,grant,id,grant,...(receivedAt===null?[]:[receivedAt])];
     const now=receivedAt??currentSeconds();
@@ -193,7 +198,7 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
       // Internal normalized adapter only, reached through a configured mapping.
       // Use the same health permission and receipt fence.
       const hrv=normalizeHRVMeasurement(item);
-      if(!hrv||receivedAt===null||permissions[kind]!==permissions.dailies) {ignored++;continue;}
+      if(!hrv||receivedAt===null||permissions[kind]!==permissions.dailies) {ignore(kind,"invalid_hrv_context");continue;}
       statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,hrv_milliseconds,received_at) SELECT ?,'hrv',?,?,?"+guard+
         "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET hrv_milliseconds=excluded.hrv_milliseconds,received_at=excluded.received_at WHERE excluded.received_at > garmin_health.received_at")
         .bind(id,hrv.day,hrv.milliseconds,now,...guardArgs);
@@ -207,7 +212,8 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
         .bind(id,kind,item.day,item.sleep,item.resting,now,...guardArgs);
     }
     const result=await statement.run();
-    if(result.meta?.changes===1) accepted++;else ignored++;
+    if(result.meta?.changes===1) {accepted++;report(kind,"accepted");}
+    else ignore(kind,"write_guard_or_non_newer_receipt");
   }
   return {accepted,ignored,consentEvents};
 }

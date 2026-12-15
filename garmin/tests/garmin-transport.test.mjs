@@ -338,3 +338,22 @@ test("single-account verification rejects foreign and mixed deliveries before qu
     {...e,GARMIN_DB:{prepare(){dbAccess++;throw Error("unexpected access");}}});
   assert.deepEqual([retry,ack,dbAccess],[1,0,0]);
 });
+
+test("ingress and queue diagnostics use fixed labels without raw identifiers or errors",async()=>{
+  const original=console.info, logs=[];
+  console.info=(message)=>logs.push(JSON.parse(message));
+  try {
+    assert.equal((await transport.fetch(request(),env)).status,200);
+    assert.deepEqual(logs.at(-1),{event:"garmin_ingestion",stage:"ingress",outcome:"queued",received:{activities:1}});
+    assert.equal((await transport.fetch(request({payload:{bad:1}}),env)).status,400);
+    assert.equal(logs.at(-1).outcome,"rejected");
+    assert.equal(logs.at(-1).httpStatus,400);
+    assert.equal(logs.at(-1).at,"parse_envelope");
+    let retry=0;
+    await transport.queue({messages:[{body:{version:1,sealed:"private_fixture"},retry(){retry++;}}]},env);
+    assert.equal(retry,1);
+    assert.deepEqual(logs.at(-1),{event:"garmin_ingestion",stage:"queue",outcome:"retry",at:"decode"});
+    const output=JSON.stringify(logs);
+    for(const value of ["fixture_user","fixture_record","private_fixture","fixture_client"]) assert.equal(output.includes(value),false);
+  } finally {console.info=original;}
+});

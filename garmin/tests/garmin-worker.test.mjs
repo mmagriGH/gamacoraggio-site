@@ -751,3 +751,34 @@ test("actual withdrawal during callback remains a fence even if followed by a fu
   const rows=f.sql.prepare("SELECT device_hash,permissions_json FROM garmin_connections").all();
   assert.equal(rows.length,1);assert.equal(rows[0].device_hash,f.hash);assert.equal(rows[0].permissions_json,"[]");
 });
+
+// Synthetic summaries model the three supported activity types without actual
+// user IDs, GPS coordinates, names or personal measurement values.
+test("diagnostics observe all three activity types and receipt deduplication",async t=>{
+  const f=fixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const kinds=["RUNNING","WALKING","STRENGTH_TRAINING"];
+  const events=validate({activities:kinds.map((kind,i)=>({userId:id,summaryId:900001+i,
+    activityType:kind,startTimeInSeconds:now-3000+i*600,durationInSeconds:600}))});
+  const observations=[];
+  const observe=(kind,outcome)=>observations.push([kind,outcome]);
+  assert.deepEqual(await ingest(f.env.GARMIN_DB,events,scopes,now,false,observe),{accepted:3,ignored:0,consentEvents:0});
+  assert.deepEqual(observations,Array(3).fill(["activities","accepted"]));
+  assert.deepEqual(f.sql.prepare("SELECT sport FROM garmin_activities ORDER BY sport").all().map(r=>r.sport),[...kinds].sort());
+  observations.length=0;
+  assert.deepEqual(await ingest(f.env.GARMIN_DB,events,scopes,now,false,observe),{accepted:0,ignored:3,consentEvents:0});
+  assert.deepEqual(observations,Array(3).fill(["activities","write_guard_or_non_newer_receipt"]));
+  assert.equal(f.count("garmin_activities"),3);
+});
+test("diagnostics distinguish absent connection, denied grant and receipt boundary without changing writes",async t=>{
+  const f=fixture(t),now=Math.floor(Date.now()/1000),observations=[];
+  const observe=(kind,outcome)=>observations.push([kind,outcome]);
+  const events=validate({activities:[activity]});
+  await ingest(f.env.GARMIN_DB,validate({activities:[{...activity,userId:"unknown_fixture"}]}),scopes,now,false,observe);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json='[]'").run();
+  await ingest(f.env.GARMIN_DB,events,scopes,now,false,observe);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?,updated_at=?").run(grant,now);
+  await ingest(f.env.GARMIN_DB,events,scopes,now,false,observe);
+  assert.deepEqual(observations,[["activities","no_connection"],["activities","permission_missing"],["activities","receipt_before_or_at_connection_boundary"]]);
+  assert.equal(f.count("garmin_activities"),0);
+});
