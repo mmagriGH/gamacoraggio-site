@@ -117,7 +117,7 @@ export const verifyAuthorization = context => run(context, async ({request,env})
   let conn=await connected(env,hash);
   if(!conn) return json({state:"not_linked",activityGranted:false,healthGranted:false});
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
-  if(conn.access_expires_at===-1) throw new PublicError("Garmin refresh is pending or interrupted; check again",409);
+  if(conn.access_expires_at===-1) return json({state:"refresh_required",activityGranted:false,healthGranted:false});
   if(conn.access_expires_at<=currentSeconds()) {
     if(!conn.refresh_ciphertext||(conn.refresh_expires_at&&conn.refresh_expires_at<=currentSeconds()))
       return json({state:"refresh_required",activityGranted:false,healthGranted:false});
@@ -153,8 +153,13 @@ export const verifyAuthorization = context => run(context, async ({request,env})
   await requireOAuthPilotAccount(env,id);
   if(JSON.stringify(after.map(values))!==expected)
     throw new PublicError("Garmin connection changed during verification; check again",409);
+  const prior=storedPermissions(conn.permissions_json);
   const same=before.every(row=>JSON.stringify(fresh)===JSON.stringify(storedPermissions(row.permissions_json)));
-  if(!same) {
+  // Extra upstream scopes alone are not withdrawal. Retain only previously
+  // verified, agreeing grants; added grants require explicit fresh OAuth.
+  const additive=prior.length>0&&prior.every(p=>fresh.includes(p))&&
+    before.every(row=>JSON.stringify(prior)===JSON.stringify(storedPermissions(row.permissions_json)));
+  if(!same&&!additive) {
     // Conservative account-wide withdrawal: only explicit reauthorization can
     // restore grants. All deletes and the grant change share an atomic snapshot
     // guard, so an older verification cannot erase a newer connection.
@@ -172,8 +177,8 @@ export const verifyAuthorization = context => run(context, async ({request,env})
     return json({state:"permissions_changed",activityGranted:false,healthGranted:false,checkedAt:currentSeconds()});
   }
   return json({state:"verified",
-    activityGranted:fresh.includes(env.GARMIN_ACTIVITY_PERMISSION),
-    healthGranted:fresh.includes(env.GARMIN_HEALTH_PERMISSION),
+    activityGranted:prior.includes(env.GARMIN_ACTIVITY_PERMISSION),
+    healthGranted:prior.includes(env.GARMIN_HEALTH_PERMISSION),
     checkedAt:currentSeconds()});
 });
 export const disconnect = context => run(context, async ({request,env}) => {
@@ -337,9 +342,9 @@ export const contextData = context => run(context, async ({request,env}) => {
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
   const state=await ingestionState(env);
   if(state!=="ready") return empty(true,state);
-  const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(conn.garmin_user_id).all()).results||[];
+  const snapshot=async()=> (await env.GARMIN_DB.prepare("SELECT device_hash,permissions_json,updated_at,access_expires_at FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash").bind(conn.garmin_user_id).all()).results||[];
   const before=await snapshot();
-  if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json)) return empty(true,state);
+  if(!before.some(r=>r.device_hash===hash&&r.updated_at===conn.updated_at&&r.permissions_json===conn.permissions_json&&r.access_expires_at>currentSeconds())) return empty(true,state);
   const granted=displayScopes(before,env);
   const activePilot=requireOAuthPilot(env);
   const access={
@@ -370,10 +375,11 @@ export const contextData = context => run(context, async ({request,env}) => {
   // Suppress results if consent/linkage changed while the queries ran.
   const after=await snapshot();
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
-  if(JSON.stringify(before)!==JSON.stringify(after)) return empty(after.some(r=>r.device_hash===hash),state);
+  if(JSON.stringify(before)!==JSON.stringify(after)||!after.some(r=>r.device_hash===hash&&r.access_expires_at>currentSeconds())) return empty(after.some(r=>r.device_hash===hash),state);
   const pilot=requireOAuthPilot(env);
   return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
+    wellnessHistoryExtended:access.healthAllowed&&extended,
     pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot),
     internalVerificationCoaching:internalVerificationCoaching(env,access,pilot)});
 });

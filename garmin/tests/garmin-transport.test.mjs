@@ -357,3 +357,18 @@ test("ingress and queue diagnostics use fixed labels without raw identifiers or 
     for(const value of ["fixture_user","fixture_record","private_fixture","fixture_client"]) assert.equal(output.includes(value),false);
   } finally {console.info=original;}
 });
+
+
+test("daily projection keeps highest cumulative revision first without queueing ranking inputs",async()=>{
+  let sent;
+  const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",
+    ...await pilotEnv("wellness"),GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
+  const early={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:60,durationInSeconds:600};
+  const late={...early,restingHeartRateInBeatsPerMinute:52,durationInSeconds:86400};
+  assert.equal((await transport.fetch(request({payload:{dailies:[early,late]}}),e)).status,200);
+  const envelope=JSON.parse(await unseal({GARMIN_ENCRYPTION_KEY_B64:key},sent.sealed));
+  assert.deepEqual(envelope.payload,{dailies:[
+    {userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52},
+    {userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:60}
+  ]});
+});

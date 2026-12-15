@@ -50,7 +50,14 @@ function health(event,kind) {
   const sleep=kind==="sleeps"&&typeof value==="number"&&Number.isFinite(value)&&value>=0&&value<=86400?Math.round(value):null;
   const hr=event.restingHeartRateInBeatsPerMinute;
   const resting=Number.isInteger(hr)&&hr>=25&&hr<=250?hr:null;
-  return sleep===null&&resting===null?null:{day,sleep,resting};
+  if(sleep===null&&resting===null) return null;
+  // Rank revisions only within the same authenticated delivery. Garmin's
+  // daily duration is cumulative; a known finalized sleep outranks an
+  // unclassified/preliminary one. Do not store these ranking inputs.
+  const rank=kind==="dailies"&&Number.isSafeInteger(event.durationInSeconds)&&
+    event.durationInSeconds>=0&&event.durationInSeconds<=86400?event.durationInSeconds:
+    kind==="sleeps"&&event.validation==="ENHANCED_FINAL"?1:0;
+  return {day,sleep,resting,rank};
 }
 
 // Validate whole envelope before database writes. Reject unknown group shapes,
@@ -87,6 +94,19 @@ export function validate(payload,hrvMapping=null) {
       if(!item) throw new PublicError("Invalid summary",422);
       data.push({kind,id:event.userId,item});
     }
+  }
+  // Preserve positions of independent records; only reorder revisions of
+  // the same account/category/day. Stable order retains old behavior on ties.
+  const groups=new Map();
+  for(const [index,event] of data.entries()) {
+    if(event.kind!=="dailies"&&event.kind!=="sleeps") continue;
+    const key=JSON.stringify([event.kind,event.id,event.item.day]);
+    if(!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(index);
+  }
+  for(const indices of groups.values()) {
+    const ordered=indices.map(i=>data[i]).sort((a,b)=>b.item.rank-a.item.rank);
+    indices.forEach((index,i)=>{data[index]=ordered[i];});
   }
   return {controls,data};
 }
@@ -176,8 +196,14 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
     }
     consentEvents++;
   }
+  const seenHealthDays=new Set();
   for(const {kind,id,item} of events.data) {
     if(blocked.has(id)) {ignore(kind,"control_in_same_delivery");continue;}
+    if(kind==="dailies"||kind==="sleeps") {
+      const key=JSON.stringify([kind,id,item.day]);
+      if(seenHealthDays.has(key)) {ignore(kind,"superseded_in_delivery");continue;}
+      seenHealthDays.add(key);
+    }
     const rows=(await db.prepare("SELECT permissions_json,updated_at FROM garmin_connections WHERE garmin_user_id=?").bind(id).all()).results||[];
     // If installations disagree, deny the event until permissions are refreshed.
     if(!rows.length) {ignore(kind,"no_connection");continue;}

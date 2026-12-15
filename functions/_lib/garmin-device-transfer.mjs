@@ -29,10 +29,15 @@ export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,befo
   // Fresh explicit OAuth only. A flow started before a consent/registration
   // change must not replace the newer state. Ambiguity fails closed.
   const started=flow.expires_at-600;
-  if(before.some(r=>r.updated_at>=started||r.access_expires_at===-1)) throw new PublicError('Garmin connection changed during sign-in. Start again.',409);
+  if(before.some(r=>r.updated_at>=started)) throw new PublicError('Garmin connection changed during sign-in. Start again.',409);
   const expected=JSON.stringify(before.map(values));
   const grants=JSON.stringify(fresh);
-  const preserve=before.length>0&&fresh.length>0&&before.every(r=>JSON.stringify(existingGrants(r.permissions_json))===grants);
+  // A fresh, authenticated grant may add scopes without losing previously
+  // authorized history. Never preserve when any prior scope was removed or
+  // when an installation had no verified grant.
+  const prior=before.map(r=>existingGrants(r.permissions_json));
+  const preserve=prior.length>0&&prior.every(g=>g.length>0&&
+    JSON.stringify(g)===JSON.stringify(prior[0])&&g.every(p=>fresh.includes(p)));
   const version=Math.max(now,...before.map(r=>r.updated_at+1));
   const snapshot=`(SELECT COALESCE(json_group_array(json_array(${columns})),'[]') FROM (SELECT ${columns} FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))`;
   const insert=db.prepare(`INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at)
@@ -41,7 +46,9 @@ export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,befo
     ON CONFLICT(device_hash) DO UPDATE SET access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=excluded.updated_at WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id`)
     .bind(flow.device_hash,id,access,refresh,accessExpires,refreshExpires,grants,now,version,state,flow.device_hash,consumedAt,now,tag,id,expected,id,capacity);
   // Every mutation is fenced by the exact newly sealed credential, unique to
-  // this OAuth callback. D1 batch is atomic; failed CAS cannot retire devices.
+  // this OAuth callback. The full snapshot includes the refresh claim and
+  // both old credentials: a late refresh cannot overwrite this fresh grant.
+  // D1 batch is atomic; failed CAS cannot retire devices.
   const fence=' AND EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND device_hash=? AND access_ciphertext=? AND updated_at=?)';
   const args=[id,flow.device_hash,access,version];
   const mutations=[insert];

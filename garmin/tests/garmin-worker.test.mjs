@@ -314,11 +314,11 @@ test("extended history is opt-in, bounded and preserves category consent",async 
   ],sleeps:Array.from({length:30},(_,i)=>({userId:id,calendarDate:day(i),durationInSeconds:25200}))}),scopes);
   const read=async env=>(await (await contextData({request:f.request,env})).json());
   const normal=await read(f.env);
-  assert.equal(normal.activities.length,1);assert.equal(normal.health.length,14);
+  assert.equal(normal.activities.length,1);assert.equal(normal.health.length,14);assert.equal(normal.wellnessHistoryExtended,false);
   const extended={...f.env,GARMIN_EXTENDED_HISTORY_REVIEWED:"true"};
   const result=await read(extended);
   assert.deepEqual(result.activities.map(a=>a.external_id),["recent","baseline"]);
-  assert.equal(result.health.length,30);assert.equal(result.guidance,null);
+  assert.equal(result.health.length,30);assert.equal(result.guidance,null);assert.equal(result.wellnessHistoryExtended,true);
   f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
   const revoked=await read(extended);
   assert.equal(revoked.health.length,0);assert.equal(revoked.activities.length,2);
@@ -540,7 +540,7 @@ test("ambiguous automatic renewal fails closed without reusing the refresh token
   assert.ok(first.status>=400);
   const after=f.sql.prepare("SELECT * FROM garmin_connections WHERE device_hash=?").get(f.hash);
   assert.equal(after.access_expires_at,-1);
-  assert.equal((await verifyAuthorization({request:f.request,env:f.env})).status,409);
+  assert.equal((await (await verifyAuthorization({request:f.request,env:f.env})).json()).state,"refresh_required");
   assert.equal(calls,1);
 });
 
@@ -781,4 +781,60 @@ test("diagnostics distinguish absent connection, denied grant and receipt bounda
   await ingest(f.env.GARMIN_DB,events,scopes,now,false,observe);
   assert.deepEqual(observations,[["activities","no_connection"],["activities","permission_missing"],["activities","receipt_before_or_at_connection_boundary"]]);
   assert.equal(f.count("garmin_activities"),0);
+});
+
+
+test("added upstream permission is not withdrawal and cannot grant access",async t=>{
+  const f=await authorizedFixture(t), original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  globalThis.fetch=async url=>Response.json(url.endsWith("/id")?{userId:id}:JSON.parse(grant));
+  const response=await (await verifyAuthorization({request:f.request,env:f.env})).json();
+  assert.equal(response.state,"verified");assert.equal(response.activityGranted,true);assert.equal(response.healthGranted,false);
+  assert.equal(f.sql.prepare("SELECT permissions_json FROM garmin_connections").get().permissions_json,'["FIXTURE_ACTIVITY"]');
+  assert.equal(f.count("garmin_activities"),1);
+});
+test("ambiguous refresh suppresses context without deleting authorized stored history",async t=>{
+  const f=await authorizedFixture(t);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  f.sql.exec("UPDATE garmin_connections SET access_expires_at=-1");
+  const response=await (await contextData({request:f.request,env:f.env})).json();
+  assert.equal(response.connected,true);assert.equal(response.activities.length,0);assert.equal(response.access.activityAllowed,false);
+  assert.equal(f.count("garmin_activities"),1);assert.equal(f.count("garmin_connections"),1);
+});
+test("one delivery prefers completed daily and finalized sleep revisions in either order",async t=>{
+  const f=fixture(t), now=Math.floor(Date.now()/1000), day="2026-12-15";
+  const early={userId:id,calendarDate:day,durationInSeconds:3600,restingHeartRateInBeatsPerMinute:60};
+  const late={...early,durationInSeconds:86400,restingHeartRateInBeatsPerMinute:52};
+  const provisional={userId:id,calendarDate:day,durationInSeconds:18000,validation:"PRELIMINARY"};
+  const final={...provisional,durationInSeconds:24000,validation:"ENHANCED_FINAL"};
+  for(const reverse of [false,true]) {
+    f.sql.exec("DELETE FROM garmin_health");
+    const ordered=a=>reverse?a.reverse():a;
+    const result=await ingest(f.env.GARMIN_DB,validate({dailies:ordered([early,late]),sleeps:ordered([provisional,final])}),scopes,now);
+    assert.deepEqual(result,{accepted:2,ignored:2,consentEvents:0});
+    assert.equal(f.sql.prepare("SELECT resting_hr FROM garmin_health WHERE event_kind='dailies'").get().resting_hr,52);
+    assert.equal(f.sql.prepare("SELECT sleep_seconds FROM garmin_health WHERE event_kind='sleeps'").get().sleep_seconds,24000);
+  }
+});
+
+
+test("three complete wellness streams need eight observation days to build seven earlier days",async t=>{
+  const f=await authorizedFixture(t);
+  f.sql.exec(readFileSync(new URL("../migrations/0001_hrv.sql",import.meta.url),"utf8"));
+  const now=Math.floor(Date.now()/1000);
+  const insert=f.sql.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,resting_hr,received_at,hrv_milliseconds) VALUES (?,?,?,?,?,?,?)");
+  for(let i=0;i<8;i++) {
+    const day=new Date((now-i*86400)*1000).toISOString().slice(0,10);
+    insert.run(id,"dailies",day,null,55,now,null);
+    insert.run(id,"sleeps",day,24000,null,now,null);
+    insert.run(id,"hrv",day,null,null,now,40);
+  }
+  const env={...f.env,GARMIN_HRV_DISPLAY_REVIEWED:"true"};
+  const limited=await (await contextData({request:f.request,env})).json();
+  assert.equal(limited.health.length,21);assert.equal(limited.wellnessHistoryExtended,false);
+  const reviewed=await (await contextData({request:f.request,env:{...env,GARMIN_EXTENDED_HISTORY_REVIEWED:"true"}})).json();
+  assert.equal(reviewed.health.length,24);assert.equal(reviewed.wellnessHistoryExtended,true);
+  assert.equal(f.count("garmin_health"),24);
 });
