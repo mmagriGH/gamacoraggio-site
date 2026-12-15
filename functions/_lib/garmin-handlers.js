@@ -4,6 +4,7 @@ import {
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
   validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
 } from "./garmin-core.js";
+import {transferSnapshot,checkedGrants,encodeFlow,decodeFlow,commitAuthorizedTransfer} from "./garmin-device-transfer.mjs";
 
 const run = async (context, handler, asHtml = false, allowWithdrawal = false) => {
   try { requireReady(context.env,allowWithdrawal); return await handler(context); }
@@ -30,14 +31,15 @@ export const start = context => run(context, async ({request,env}) => {
   await deleteExpiredFlows(env);
   const state=randomSecret();
   const verifier=randomSecret(64);
+  const transfer=request.headers.get("X-EnduroStrength-Transfer")==="1";
   await env.GARMIN_DB.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)")
-    .bind(state,hash,await seal(env,verifier),currentSeconds()+600).run();
+    .bind(state,hash,await seal(env,encodeFlow(verifier,transfer)),currentSeconds()+600).run();
   const url=new URL(GARMIN_AUTHORIZE);
   url.search=new URLSearchParams({
     client_id:env.GARMIN_CLIENT_ID,response_type:"code",code_challenge:await pkceChallenge(verifier),
     code_challenge_method:"S256",redirect_uri:callbackURL(env),state
   }).toString();
-  return json({authorizationURL:url.toString(),expiresIn:600});
+  return json({authorizationURL:url.toString(),expiresIn:600,transferAccepted:transfer});
 });
 export const callback = context => run(context, async ({request,env}) => {
   requireReviewedOAuthAccess(env);
@@ -53,36 +55,29 @@ export const callback = context => run(context, async ({request,env}) => {
   if(args.has("error")) return html("Garmin authorization was declined. No data was imported.");
   const code=args.get("code");
   if(!code||code.length>2048) throw new PublicError("Authorization code missing",400);
+  const mode=decodeFlow(await unseal(env,flow.verifier_ciphertext));
   const token=await tokenRequest(env,{
-    grant_type:"authorization_code",code,code_verifier:await unseal(env,flow.verifier_ciphertext),redirect_uri:callbackURL(env)
+    grant_type:"authorization_code",code,code_verifier:mode.verifier,redirect_uri:callbackURL(env)
   });
   const identity=await garminAuthorized(GARMIN_USER_ID,token.access_token);
   if(typeof identity.userId!=="string" || identity.userId.length>128) throw new PublicError("Garmin did not return a valid user identifier",502);
   await requireOAuthPilotAccount(env,identity.userId);
-  const permissions=await garminAuthorized(GARMIN_PERMISSIONS,token.access_token);
+  const before=await transferSnapshot(env.GARMIN_DB,identity.userId);
+  const permissions=checkedGrants(await garminAuthorized(GARMIN_PERMISSIONS,token.access_token));
   const previous=await connected(env,flow.device_hash);
   if(previous && previous.garmin_user_id!==identity.userId) {
     throw new PublicError("Disconnect the previous Garmin account before linking a different one",409);
   }
   await requireOAuthPilotAccount(env,identity.userId);
   const now=currentSeconds();
-  // D1 serializes this INSERT statement. Checking distinct linked users
-  // within the same statement avoids a race at the Starter capacity limit.
-  const production=productionAccessSettings(env);
-  const capacity=production?.capacity??1;
-  const saved=await env.GARMIN_DB.prepare(
-    "INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?) AND (EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR (SELECT COUNT(DISTINCT garmin_user_id) FROM garmin_connections) < ?) "+
-    "ON CONFLICT(device_hash) DO UPDATE SET garmin_user_id=excluded.garmin_user_id,access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=MAX(garmin_connections.updated_at+1,excluded.updated_at) WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id AND garmin_connections.updated_at<=?"
-  ).bind(flow.device_hash,identity.userId,
-    await seal(env,token.access_token),await seal(env,token.refresh_token),
-    now+Number(token.expires_in||3600),token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
-    JSON.stringify(normalizedPermissions(permissions)),now,now,state,flow.device_hash,consumedAt,now,identity.userId,capacity,flow.expires_at-600).run();
-  if(saved.meta?.changes!==1) {
-    const counts=await env.GARMIN_DB.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n, COUNT(CASE WHEN garmin_user_id=? THEN 1 END) AS existing FROM garmin_connections").bind(identity.userId).first();
-    if(!Number(counts?.existing)&&Number(counts?.n)>=capacity)
-      throw new PublicError("Garmin connection capacity has been reached",409);
-    throw new PublicError("Garmin consent or connection changed during sign-in; start again",409);
-  }
+  const capacity=productionAccessSettings(env)?.capacity??1;
+  await commitAuthorizedTransfer(env.GARMIN_DB,{
+    flow,state,consumedAt,id:identity.userId,before,fresh:permissions,transfer:mode.transfer,
+    access:await seal(env,token.access_token),refresh:await seal(env,token.refresh_token),
+    accessExpires:now+Number(token.expires_in||3600),
+    refreshExpires:token.refresh_token_expires_in?now+Number(token.refresh_token_expires_in):null,
+    now,capacity
+  });
   return html("Your account has been linked.", 200, true);
 },true);
 export const status = context => run(context, async ({request,env}) => {
