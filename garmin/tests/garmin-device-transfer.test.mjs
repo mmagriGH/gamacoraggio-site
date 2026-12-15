@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+const tag=id=>'account:'+createHash('sha256').update(id).digest('hex');
 import {commitAuthorizedTransfer,transferSnapshot,checkedGrants,encodeFlow,decodeFlow} from '../../functions/_lib/garmin-device-transfer.mjs';
 const id='fixture', now=2000000000, fresh=['ACTIVITY','HEALTH'];
 function fixture(grants=[fresh]) {
@@ -11,7 +13,7 @@ function fixture(grants=[fresh]) {
   grants.forEach((g,i)=>sql.prepare('INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,permissions_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run('old'+i,id,'oldA'+i,'oldR'+i,now+100,JSON.stringify(g),now-1000,now-1000));
   sql.prepare('INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,received_at) VALUES (?,?,?,?,?,?)').run(id,'activity',now-3600,1800,'RUNNING',now-100);
   sql.prepare('INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,received_at) VALUES (?,?,?,?)').run(id,'dailies','2033-05-18',now-100);
-  sql.prepare('INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at,consumed_at) VALUES (?,?,?,?,?)').run('state','new','fixture',now+500,now-1);
+  sql.prepare('INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at,consumed_at,result) VALUES (?,?,?,?,?,?)').run('state','new','fixture',now+500,now-1,tag(id));
   const options=async()=>({flow:{device_hash:'new',expires_at:now+500},state:'state',consumedAt:now-1,id,before:await transferSnapshot(db,id),fresh,transfer:true,access:'newA',refresh:'newR',accessExpires:now+3600,refreshExpires:null,now,capacity:2});
   const count=t=>sql.prepare(`SELECT count(*) n FROM ${t}`).get().n;
   return {sql,db,options,count};
@@ -27,4 +29,4 @@ test('invalid grants and flow mode are rejected; legacy verifier remains valid',
 test('different account on destination device cannot be overwritten',async()=>{const f=fixture();f.sql.prepare('INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,permissions_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run('new','other','otherA','otherR',now+100,'[]',now-1000,now-1000);await assert.rejects(commitAuthorizedTransfer(f.db,await f.options()),/changed/);assert.equal(f.count('garmin_connections'),2);assert.equal(f.count('garmin_activities'),1);assert.equal(f.sql.prepare("SELECT garmin_user_id FROM garmin_connections WHERE device_hash='new'").get().garmin_user_id,'other');});
 test('a failed write rolls back the complete transfer',async()=>{const f=fixture();const o=await f.options();f.sql.exec("CREATE TRIGGER refuse_retirement BEFORE DELETE ON garmin_connections BEGIN SELECT RAISE(ABORT,'test failure'); END");await assert.rejects(commitAuthorizedTransfer(f.db,o),/test failure/);assert.equal(f.count('garmin_connections'),1);assert.equal(f.count('garmin_activities'),1);assert.equal(f.count('garmin_health'),1);});
 
-test('foreign account at capacity is rejected without changing retained data',async()=>{const f=fixture();const o=await f.options();await assert.rejects(commitAuthorizedTransfer(f.db,{...o,id:'foreign',before:[],capacity:1}),/capacity has been reached/);assert.equal(f.count('garmin_connections'),1);assert.equal(f.count('garmin_activities'),1);assert.equal(f.count('garmin_health'),1);});
+test('foreign account at capacity is rejected without changing retained data',async()=>{const f=fixture();const o=await f.options();f.sql.prepare('UPDATE garmin_oauth_flows SET result=?').run(tag('foreign'));await assert.rejects(commitAuthorizedTransfer(f.db,{...o,id:'foreign',before:[],capacity:1}),/capacity has been reached/);assert.equal(f.count('garmin_connections'),1);assert.equal(f.count('garmin_activities'),1);assert.equal(f.count('garmin_health'),1);});

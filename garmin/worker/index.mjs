@@ -3,6 +3,7 @@ import { PublicError, json, sha256, currentSeconds } from "../../functions/_lib/
 import { normalizedActivity, normalizedPermissions } from "../../functions/_lib/garmin-handlers.js";
 
 import {normalizeHRVMeasurement} from "./hrv-normalized.mjs";
+import {invalidateAccountFlows} from "../../functions/_lib/garmin-device-transfer.mjs";
 
 const MAX_EVENTS=100;
 const GROUPS=new Set(["activities","dailies","sleeps","deregistrations","userPermissionsChange"]);
@@ -101,7 +102,7 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
   // approved. Missing/malformed notices clear all grants.
   for(const {kind,id,remaining} of events.controls) {
     blocked.add(id);
-    const invalidate=db.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id);
+    const invalidate=await invalidateAccountFlows(db,id);
     if(kind==="userPermissionsChange"&&granular&&remaining.length>0) {
       // Intersect inside the atomic write, not a read/modify/write snapshot.
       // Malformed existing permission values cannot become valid grants.

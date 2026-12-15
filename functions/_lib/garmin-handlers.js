@@ -4,7 +4,7 @@ import {
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
   validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
 } from "./garmin-core.js";
-import {transferSnapshot,checkedGrants,encodeFlow,decodeFlow,commitAuthorizedTransfer} from "./garmin-device-transfer.mjs";
+import {transferSnapshot,checkedGrants,encodeFlow,decodeFlow,commitAuthorizedTransfer,bindFlowAccount,invalidateAccountFlows} from "./garmin-device-transfer.mjs";
 
 const run = async (context, handler, asHtml = false, allowWithdrawal = false) => {
   try { requireReady(context.env,allowWithdrawal); return await handler(context); }
@@ -60,8 +60,9 @@ export const callback = context => run(context, async ({request,env}) => {
     grant_type:"authorization_code",code,code_verifier:mode.verifier,redirect_uri:callbackURL(env)
   });
   const identity=await garminAuthorized(GARMIN_USER_ID,token.access_token);
-  if(typeof identity.userId!=="string" || identity.userId.length>128) throw new PublicError("Garmin did not return a valid user identifier",502);
+  if(typeof identity.userId!=="string" || !identity.userId || identity.userId.length>128) throw new PublicError("Garmin did not return a valid user identifier",502);
   await requireOAuthPilotAccount(env,identity.userId);
+  await bindFlowAccount(env.GARMIN_DB,{state,flow,consumedAt,id:identity.userId,now:currentSeconds()});
   const before=await transferSnapshot(env.GARMIN_DB,identity.userId);
   const permissions=checkedGrants(await garminAuthorized(GARMIN_PERMISSIONS,token.access_token));
   const previous=await connected(env,flow.device_hash);
@@ -139,7 +140,7 @@ export const verifyAuthorization = context => run(context, async ({request,env})
     // guard, so an older verification cannot erase a newer connection.
     const guard=" AND (SELECT COALESCE(json_group_array(json_array("+columns+")),'[]') FROM (SELECT "+columns+" FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))=?";
     const result=await env.GARMIN_DB.batch([
-      env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)"+guard).bind(id,id,expected),
+      await invalidateAccountFlows(env.GARMIN_DB,id,guard,[id,expected]),
       env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?"+guard).bind(id,id,expected),
       env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,id,expected),
       env.GARMIN_DB.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?"+guard).bind(id,id,expected)
@@ -170,7 +171,7 @@ export const disconnect = context => run(context, async ({request,env}) => {
   // the upstream revocation fails. Keep encrypted credentials solely so that
   // revocation can be retried, not so that importing can resume.
   await env.GARMIN_DB.batch([
-    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)").bind(id),
+    await invalidateAccountFlows(env.GARMIN_DB,id),
     env.GARMIN_DB.prepare("UPDATE garmin_connections SET permissions_json='[]',updated_at=MAX(updated_at+1,unixepoch()) WHERE garmin_user_id=?").bind(id),
     env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?").bind(id),
     env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?").bind(id)
@@ -196,7 +197,7 @@ export const disconnect = context => run(context, async ({request,env}) => {
   const expected=JSON.stringify(before.map(row=>[row.device_hash,row.updated_at,row.permissions_json]));
   const guard=" AND (SELECT COALESCE(json_group_array(json_array(device_hash,updated_at,permissions_json)),'[]') FROM (SELECT device_hash,updated_at,permissions_json FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))=?";
   await env.GARMIN_DB.batch([
-    env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?)"+guard).bind(id,id,expected),
+    await invalidateAccountFlows(env.GARMIN_DB,id,guard,[id,expected]),
     env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE garmin_user_id=?"+guard).bind(id,id,expected),
     env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE garmin_user_id=?"+guard).bind(id,id,expected),
     env.GARMIN_DB.prepare("DELETE FROM garmin_connections WHERE garmin_user_id=?"+guard).bind(id,id,expected)

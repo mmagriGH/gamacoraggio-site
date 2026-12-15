@@ -1,6 +1,6 @@
 // Explicit installation handoff. Existing account-wide withdrawal rules are
 // unchanged. No upstream revocation, manual grants or historical backfill.
-import {PublicError} from './garmin-core.js';
+import {PublicError,sha256} from './garmin-core.js';
 const columns='device_hash,updated_at,permissions_json,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at';
 const fields=columns.split(',');
 const values=row=>fields.map(k=>row[k]);
@@ -23,6 +23,7 @@ export function decodeFlow(raw) {
   return {verifier,transfer};
 }
 export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,before,fresh,transfer,access,refresh,accessExpires,refreshExpires,now,capacity}) {
+  const tag=await accountFlowTag(id);
   const other=before.some(r=>r.device_hash!==flow.device_hash);
   if(other&&!transfer) throw new PublicError('Use Move Garmin connection on the iPhone you want to connect.',409);
   // Fresh explicit OAuth only. A flow started before a consent/registration
@@ -35,10 +36,10 @@ export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,befo
   const version=Math.max(now,...before.map(r=>r.updated_at+1));
   const snapshot=`(SELECT COALESCE(json_group_array(json_array(${columns})),'[]') FROM (SELECT ${columns} FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))`;
   const insert=db.prepare(`INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?)
+    SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=? AND result=?)
     AND ${snapshot}=? AND (EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR (SELECT COUNT(DISTINCT garmin_user_id) FROM garmin_connections) < ?)
     ON CONFLICT(device_hash) DO UPDATE SET access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=excluded.updated_at WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id`)
-    .bind(flow.device_hash,id,access,refresh,accessExpires,refreshExpires,grants,now,version,state,flow.device_hash,consumedAt,now,id,expected,id,capacity);
+    .bind(flow.device_hash,id,access,refresh,accessExpires,refreshExpires,grants,now,version,state,flow.device_hash,consumedAt,now,tag,id,expected,id,capacity);
   // Every mutation is fenced by the exact newly sealed credential, unique to
   // this OAuth callback. D1 batch is atomic; failed CAS cannot retire devices.
   const fence=' AND EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND device_hash=? AND access_ciphertext=? AND updated_at=?)';
@@ -58,4 +59,26 @@ export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,befo
     throw new PublicError('Garmin consent or connection changed during sign-in; start again',409);
   }
   return {preserved:preserve};
+}
+
+// Bind the existing short-lived OAuth flow to a pseudonymous account tag
+// as soon as the authenticated identity is known. No new identity table.
+export async function accountFlowTag(id) {
+  return 'account:'+Array.from(await sha256(id),b=>b.toString(16).padStart(2,'0')).join('');
+}
+export async function bindFlowAccount(db,{state,flow,consumedAt,id,now}) {
+  const tag=await accountFlowTag(id);
+  const changed=await db.prepare("UPDATE garmin_oauth_flows SET result=? WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=? AND result='pending'")
+    .bind(tag,state,flow.device_hash,consumedAt,now).run();
+  if(Number(changed.meta?.changes)!==1) throw new PublicError('Garmin consent or connection changed during sign-in; start again',409);
+  return tag;
+}
+// A verified withdrawal can arrive before the OAuth flow knows its account.
+// Invalidate unidentified flows conservatively (a retry may be required for an
+// unrelated sign-in), as well as identified flows of the withdrawn account.
+// The statement must run in the SAME batch as the withdrawal mutations.
+export async function invalidateAccountFlows(db,id,guard='',guardArgs=[]) {
+  const tag=await accountFlowTag(id);
+  return db.prepare("DELETE FROM garmin_oauth_flows WHERE (result NOT LIKE 'account:%' OR result=? OR device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=?))"+guard)
+    .bind(tag,id,...guardArgs);
 }

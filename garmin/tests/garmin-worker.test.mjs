@@ -600,3 +600,43 @@ test("withdrawal before first connection fences an in-flight OAuth callback",asy
   assert.equal(f.count("garmin_connections"),0);
   assert.equal(f.count("garmin_activities"),0);
 });
+
+// Exercise the real callback and authenticated control processing, not just
+// the SQL helper. The destination has never been linked to this account.
+for(const phase of ['identity','permissions']) for(const kind of ['deregistrations','userPermissionsChange']) {
+  test(`cross-device ${kind} during ${phase} lookup cannot revive a grant`,async t=>{
+    const f=await authorizedFixture(t), state='Q'.repeat(43), now=Math.floor(Date.now()/1000);
+    f.sql.prepare('INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)').run(state,'new_unlinked_device',await seal(f.env,'transfer:'+'v'.repeat(86)),now+600);
+    await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+    const original=globalThis.fetch; t.after(()=>{globalThis.fetch=original;});
+    let withdrew=false;
+    globalThis.fetch=async url=>{
+      if(url.endsWith('/token')) return Response.json({access_token:'new_access',refresh_token:'new_refresh',expires_in:3600});
+      const withdraw=async()=>{await ingest(f.env.GARMIN_DB,validate({[kind]:[{userId:id}]}),scopes);withdrew=true;};
+      if(url.endsWith('/id')) {if(phase==='identity') await withdraw();return Response.json({userId:id});}
+      if(url.endsWith('/permissions')) {if(phase==='permissions') await withdraw();return Response.json({permissions:JSON.parse(grant)});}
+      throw Error('unexpected upstream route');
+    };
+    const response=await callback({request:new Request('https://fixture.invalid/callback?state='+state+'&code=fixture_code'),env:f.env});
+    assert.equal(withdrew,true);assert.equal(response.status,409);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM garmin_connections WHERE device_hash='new_unlinked_device'").get().n,0);
+    assert.equal(f.count('garmin_activities'),0);
+    assert.equal(f.count('garmin_oauth_flows'),0);
+    const retained=f.sql.prepare('SELECT permissions_json FROM garmin_connections').all();
+    assert.ok(retained.every(row=>row.permissions_json==='[]'));
+  });
+}
+
+test('provider withdrawal before first link invalidates unidentified OAuth flow',async t=>{
+  const f=await authorizedFixture(t), state='U'.repeat(43), now=Math.floor(Date.now()/1000);
+  f.sql.exec('DELETE FROM garmin_connections');
+  f.sql.prepare('INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)').run(state,'new_unlinked_device',await seal(f.env,'v'.repeat(86)),now+600);
+  const original=globalThis.fetch; t.after(()=>{globalThis.fetch=original;});
+  globalThis.fetch=async url=>{
+    if(url.endsWith('/token')) return Response.json({access_token:'new_access',refresh_token:'new_refresh'});
+    if(url.endsWith('/id')) {await ingest(f.env.GARMIN_DB,validate({deregistrations:[{userId:id}]}),scopes);return Response.json({userId:id});}
+    throw Error('withdrawn flow must not reach permission lookup');
+  };
+  const response=await callback({request:new Request('https://fixture.invalid/callback?state='+state+'&code=fixture_code'),env:f.env});
+  assert.equal(response.status,409);assert.equal(f.count('garmin_connections'),0);assert.equal(f.count('garmin_oauth_flows'),0);
+});
