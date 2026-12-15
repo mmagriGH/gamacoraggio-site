@@ -35,7 +35,7 @@ function fixture(t) {
     },
     async batch(statements) {
       sql.exec("BEGIN");
-      try {const result=statements.map(s=>s.execute());sql.exec("COMMIT");return result;}
+      try {const result=statements.map(s=>{const r=s.execute();return {...r,success:true,meta:{changes:Number(r.changes)}};});sql.exec("COMMIT");return result;}
       catch(e){sql.exec("ROLLBACK");throw e;}
     }
   };
@@ -268,7 +268,7 @@ test("failed upstream disconnection still deletes local data and removes grants"
 test("callback cannot revive an authorization flow invalidated while upstream is pending",async t=>{
   const f=await authorizedFixture(t);
   const state="S".repeat(43),now=Math.floor(Date.now()/1000);
-  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"fixture_verifier"),now+600);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"v".repeat(86)),now+600);
   const before=globalThis.fetch;
   t.after(()=>{globalThis.fetch=before;});
   let count=0;
@@ -281,6 +281,7 @@ test("callback cannot revive an authorization flow invalidated while upstream is
   };
   const result=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
   assert.equal(result.status,409);
+  assert.equal(count,3,"callback must reach the upstream withdrawal, not reject the fixture verifier");
   assert.equal(f.count("garmin_connections"),0);
 });
 
@@ -544,13 +545,13 @@ test("ambiguous automatic renewal fails closed without reusing the refresh token
 });
 
 
-test("Starter cap counts unique accounts atomically and does not charge another installation of an existing account",async t=>{
+test("Starter cap counts unique accounts atomically; moving a linked account requires explicit transfer",async t=>{
   const f=await authorizedFixture(t), before=globalThis.fetch;
   t.after(()=>{globalThis.fetch=before;});
   const env={...f.env,GARMIN_STARTER_USER_LIMIT:"1"};
-  async function signIn(state,device,user){
+  async function signIn(state,device,user,transfer=false){
     const now=Math.floor(Date.now()/1000);
-    f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,device,await seal(env,"fixture_verifier"),now+600);
+    f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,device,await seal(env,(transfer?"transfer:":"")+"v".repeat(86)),now+600);
     globalThis.fetch=async url=>{
       if(url.endsWith("/token")) return Response.json({access_token:"new_access",refresh_token:"new_refresh",expires_in:3600});
       if(url.endsWith("/id")) return Response.json({userId:user});
@@ -563,9 +564,15 @@ test("Starter cap counts unique accounts atomically and does not charge another 
   assert.equal(foreign.status,409);
   assert.match(await foreign.text(),/capacity has been reached/);
   assert.equal(f.count("garmin_connections"),1);
-  const same=await signIn("Y".repeat(43),"second_fixture_device",id);
+  const ordinary=await signIn("Y".repeat(43),"second_fixture_device",id);
+  assert.equal(ordinary.status,409);
+  assert.match(await ordinary.text(),/Move Garmin connection/);
+  assert.equal(f.count("garmin_connections"),1);
+  assert.equal(f.sql.prepare("SELECT device_hash FROM garmin_connections").get().device_hash,f.hash);
+  const same=await signIn("Z".repeat(43),"second_fixture_device",id,true);
   assert.equal(same.status,200);
-  assert.equal(f.count("garmin_connections"),2);
+  assert.equal(f.count("garmin_connections"),1);
+  assert.equal(f.sql.prepare("SELECT device_hash FROM garmin_connections").get().device_hash,"second_fixture_device");
   assert.equal(f.sql.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n FROM garmin_connections").get().n,1);
 });
 
@@ -573,7 +580,7 @@ test("Starter cap counts unique accounts atomically and does not charge another 
 test("withdrawal before first connection fences an in-flight OAuth callback",async t=>{
   const f=await authorizedFixture(t), state="W".repeat(43),now=Math.floor(Date.now()/1000);
   f.sql.prepare("DELETE FROM garmin_connections").run();
-  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"fixture_verifier"),now+600);
+  f.sql.prepare("INSERT INTO garmin_oauth_flows (state,device_hash,verifier_ciphertext,expires_at) VALUES (?,?,?,?)").run(state,f.hash,await seal(f.env,"v".repeat(86)),now+600);
   const before=globalThis.fetch;
   t.after(()=>{globalThis.fetch=before;});
   let count=0;
@@ -588,6 +595,7 @@ test("withdrawal before first connection fences an in-flight OAuth callback",asy
   };
   const response=await callback({request:new Request("https://fixture.invalid/callback?state="+state+"&code=fixture_code"),env:f.env});
   assert.equal(response.status,409);
+  assert.equal(count,3,"callback must reach the upstream withdrawal, not reject the fixture verifier");
   assert.equal(f.count("garmin_oauth_flows"),0);
   assert.equal(f.count("garmin_connections"),0);
   assert.equal(f.count("garmin_activities"),0);

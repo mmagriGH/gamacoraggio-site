@@ -1,0 +1,61 @@
+// Explicit installation handoff. Existing account-wide withdrawal rules are
+// unchanged. No upstream revocation, manual grants or historical backfill.
+import {PublicError} from './garmin-core.js';
+const columns='device_hash,updated_at,permissions_json,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at';
+const fields=columns.split(',');
+const values=row=>fields.map(k=>row[k]);
+export async function transferSnapshot(db,id) {
+  return (await db.prepare(`SELECT ${columns} FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash`).bind(id).all()).results||[];
+}
+export function checkedGrants(value) {
+  const a=Array.isArray(value)?value:value?.permissions;
+  if(!Array.isArray(a)||a.length>100||!a.every(x=>typeof x==='string'&&/^[A-Z0-9_]{1,80}$/.test(x))) throw new PublicError('Garmin returned invalid permissions',502);
+  return [...new Set(a)].sort();
+}
+function existingGrants(raw) { try {return checkedGrants(JSON.parse(raw));} catch {return [];} }
+// Use the existing encrypted verifier field; the mode is bound to the
+// original authenticated start request, not to callback query parameters.
+export function encodeFlow(verifier,transfer) {return transfer?'transfer:'+verifier:verifier;}
+export function decodeFlow(raw) {
+  const transfer=raw.startsWith('transfer:');
+  const verifier=transfer?raw.slice(9):raw;
+  if(!/^[A-Za-z0-9_-]{43,128}$/.test(verifier)) throw new PublicError('Invalid Garmin sign-in session',400);
+  return {verifier,transfer};
+}
+export async function commitAuthorizedTransfer(db,{flow,state,consumedAt,id,before,fresh,transfer,access,refresh,accessExpires,refreshExpires,now,capacity}) {
+  const other=before.some(r=>r.device_hash!==flow.device_hash);
+  if(other&&!transfer) throw new PublicError('Use Move Garmin connection on the iPhone you want to connect.',409);
+  // Fresh explicit OAuth only. A flow started before a consent/registration
+  // change must not replace the newer state. Ambiguity fails closed.
+  const started=flow.expires_at-600;
+  if(before.some(r=>r.updated_at>=started||r.access_expires_at===-1)) throw new PublicError('Garmin connection changed during sign-in. Start again.',409);
+  const expected=JSON.stringify(before.map(values));
+  const grants=JSON.stringify(fresh);
+  const preserve=before.length>0&&fresh.length>0&&before.every(r=>JSON.stringify(existingGrants(r.permissions_json))===grants);
+  const version=Math.max(now,...before.map(r=>r.updated_at+1));
+  const snapshot=`(SELECT COALESCE(json_group_array(json_array(${columns})),'[]') FROM (SELECT ${columns} FROM garmin_connections WHERE garmin_user_id=? ORDER BY device_hash))`;
+  const insert=db.prepare(`INSERT INTO garmin_connections (device_hash,garmin_user_id,access_ciphertext,refresh_ciphertext,access_expires_at,refresh_expires_at,permissions_json,created_at,updated_at)
+    SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM garmin_oauth_flows WHERE state=? AND device_hash=? AND consumed_at=? AND expires_at>=?)
+    AND ${snapshot}=? AND (EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=?) OR (SELECT COUNT(DISTINCT garmin_user_id) FROM garmin_connections) < ?)
+    ON CONFLICT(device_hash) DO UPDATE SET access_ciphertext=excluded.access_ciphertext,refresh_ciphertext=excluded.refresh_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,permissions_json=excluded.permissions_json,updated_at=excluded.updated_at WHERE garmin_connections.garmin_user_id=excluded.garmin_user_id`)
+    .bind(flow.device_hash,id,access,refresh,accessExpires,refreshExpires,grants,now,version,state,flow.device_hash,consumedAt,now,id,expected,id,capacity);
+  // Every mutation is fenced by the exact newly sealed credential, unique to
+  // this OAuth callback. D1 batch is atomic; failed CAS cannot retire devices.
+  const fence=' AND EXISTS (SELECT 1 FROM garmin_connections WHERE garmin_user_id=? AND device_hash=? AND access_ciphertext=? AND updated_at=?)';
+  const args=[id,flow.device_hash,access,version];
+  const mutations=[insert];
+  if(!preserve) for(const table of ['garmin_activities','garmin_health']) mutations.push(db.prepare(`DELETE FROM ${table} WHERE garmin_user_id=?`+fence).bind(id,...args));
+  mutations.push(db.prepare('DELETE FROM garmin_oauth_flows WHERE device_hash IN (SELECT device_hash FROM garmin_connections WHERE garmin_user_id=? AND device_hash<>?)'+fence).bind(id,flow.device_hash,...args));
+  mutations.push(db.prepare('DELETE FROM garmin_connections WHERE garmin_user_id=? AND device_hash<>?'+fence).bind(id,flow.device_hash,...args));
+  const results=await db.batch(mutations);
+  if(results.some(r=>r.success===false)) throw new PublicError('Garmin consent or connection changed during sign-in; start again',409);
+  if(Number(results[0]?.meta?.changes)!==1) {
+    // Preserve the existing capacity-specific feedback after a failed atomic
+    // insert. This read cannot grant access or change the transaction outcome.
+    const counts=(await db.prepare("SELECT COUNT(DISTINCT garmin_user_id) AS n, COUNT(CASE WHEN garmin_user_id=? THEN 1 END) AS existing FROM garmin_connections").bind(id).all()).results?.[0];
+    if(counts&&!Number(counts.existing)&&Number(counts.n)>=capacity)
+      throw new PublicError('Garmin connection capacity has been reached',409);
+    throw new PublicError('Garmin consent or connection changed during sign-in; start again',409);
+  }
+  return {preserved:preserve};
+}
