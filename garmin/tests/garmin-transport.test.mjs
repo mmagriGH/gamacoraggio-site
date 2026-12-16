@@ -201,6 +201,7 @@ test("large daily pilot requests queue only validated necessary measurements",as
   const e={...env,GARMIN_AUTH_MODE:"source_network_only",GARMIN_NETWORK_ONLY_REVIEWED:"true",
     ...await pilotEnv("wellness"),GARMIN_DELIVERY_QUEUE:{async send(value){sent=value;}}};
   const daily={userId:"fixture_user",calendarDate:"2026-12-09",restingHeartRateInBeatsPerMinute:52,
+    averageHeartRateInBeatsPerMinute:75,minHeartRateInBeatsPerMinute:45,
     unusedFixture:"x".repeat(180*1024)};
   assert.equal((await transport.fetch(request({payload:{dailies:[daily]}}),e)).status,200);
   assert.equal(sent.version,2);

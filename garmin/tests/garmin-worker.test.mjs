@@ -838,3 +838,19 @@ test("three complete wellness streams need eight observation days to build seven
   assert.equal(reviewed.health.length,24);assert.equal(reviewed.wellnessHistoryExtended,true);
   assert.equal(f.count("garmin_health"),24);
 });
+
+
+test("daily resting HR never falls back to average or minimum HR; walking is ingested",async t=>{
+  const f=fixture(t);
+  const date=new Date().toISOString().slice(0,10);
+  const daily={userId:id,calendarDate:date,restingHeartRateInBeatsPerMinute:52,
+    averageHeartRateInBeatsPerMinute:75,minHeartRateInBeatsPerMinute:45};
+  const response=await send(f.env,{dailies:[daily],activities:[{...activity,summaryId:"fixture_walk",activityType:"WALKING",durationInSeconds:1022}]});
+  assert.equal(response.status,200);
+  assert.equal(f.sql.prepare("SELECT resting_hr FROM garmin_health WHERE event_kind='dailies'").get().resting_hr,52);
+  assert.equal(f.sql.prepare("SELECT sport FROM garmin_activities").get().sport,"WALKING");
+  const missing={...daily,calendarDate:"2026-12-01"};
+  delete missing.restingHeartRateInBeatsPerMinute;
+  await send(f.env,{dailies:[missing]});
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM garmin_health WHERE resting_hr IN (75,45)").get().n,0);
+});
