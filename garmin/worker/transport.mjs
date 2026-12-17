@@ -1,6 +1,7 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
 import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy,productionAccessSettings,requireProductionAccount} from "../../functions/_lib/garmin-core.js";
+import {activityMetricsMapping} from "../../functions/_lib/garmin-activity-metrics.mjs";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
 function ipv4(value) {
@@ -289,7 +290,8 @@ export default {
         stage="delivery_scope";
         await checkDeliveryScope(body.payload,env);
         stage="validate";
-        const events=validate(body.payload,configuredHRVMapping(env));
+        const metricsMapping=activityMetricsMapping(env,"ingest");
+        const events=validate(body.payload,configuredHRVMapping(env),metricsMapping);
         stage="retention";
         const retained=retainedGarminEvents(events,env,body.receivedAt,now);
         const received=countEvents(events), eligible=countEvents(retained), byCategory={};
@@ -298,7 +300,7 @@ export default {
           const key=diagnosticKind(kind);
           const bucket=byCategory[key]??(byCategory[key]={});
           bucket[outcome]=(bucket[outcome]??0)+1;
-        });
+        },metricsMapping);
         stage="ack";
         message.ack();
         deliveryLog({stage:"queue",outcome:"processed",received,eligible,byCategory,...result});

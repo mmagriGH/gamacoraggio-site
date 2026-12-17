@@ -854,3 +854,47 @@ test("daily resting HR never falls back to average or minimum HR; walking is ing
   await send(f.env,{dailies:[missing]});
   assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM garmin_health WHERE resting_hr IN (75,45)").get().n,0);
 });
+
+
+test("reviewed activity metrics persist behind consent, receipt, and display gates",async t=>{
+  const f=await authorizedFixture(t);
+  const now=Math.floor(Date.now()/1000);
+  // No migration or feature variables are necessary on the legacy path.
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]}),scopes);
+  f.sql.exec(readFileSync(new URL("../activity-metrics-migration.sql",import.meta.url),"utf8"));
+  const fields={runCadenceSPM:"fixtureCadence",aerobicTrainingEffect:"fixtureAerobic",primaryTrainingBenefit:{field:"fixtureBenefit",values:{FIXTURE_THRESHOLD:"threshold"}}};
+  const enabled={...f.env,GARMIN_ACTIVITY_METRICS_REVIEWED:"true",GARMIN_ACTIVITY_METRICS_DISPLAY_REVIEWED:"true",GARMIN_ACTIVITY_METRICS_FIELDS:JSON.stringify(fields)};
+  const enriched={...activity,fixtureCadence:166,fixtureAerobic:3.9,fixtureBenefit:"FIXTURE_THRESHOLD",unreviewed:"do not retain"};
+  const events=validate({activities:[enriched]},null,fields);
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now-2,false,null,fields)).accepted,0);
+  // Make legacy fixture older so the new receipt is newer than the row.
+  f.sql.prepare("UPDATE garmin_activities SET received_at=?").run(now-10);
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now-2,false,null,fields)).accepted,1);
+  const row=f.sql.prepare("SELECT performance_json FROM garmin_activities").get();
+  assert.deepEqual(JSON.parse(row.performance_json),{runCadenceSPM:166,aerobicTrainingEffect:3.9,primaryTrainingBenefit:"threshold"});
+  const read=async env=>(await (await contextData({request:f.request,env})).json()).activities;
+  assert.equal(Object.hasOwn((await read(f.env))[0],"performance"),false);
+  assert.equal(Object.hasOwn((await read({...enabled,GARMIN_ACTIVITY_METRICS_DISPLAY_REVIEWED:"false"}))[0],"performance"),false);
+  const visible=(await read(enabled))[0];
+  assert.deepEqual(visible.performance,{runCadenceSPM:166,aerobicTrainingEffect:3.9,primaryTrainingBenefit:"threshold"});
+  assert.equal(Object.hasOwn(visible,"performance_json"),false);
+  assert.equal(Object.hasOwn(visible,"effort_review_allowed"),false);
+  assert.equal(Object.hasOwn((await read({...enabled,GARMIN_ACTIVITY_EFFORT_REVIEWED:"true"}))[0],"effort_review_allowed"),false);
+  assert.equal(Object.hasOwn((await read({...enabled,GARMIN_PLANNING_REVIEWED:"true"}))[0],"effort_review_allowed"),false);
+  const reviewed={...enabled,GARMIN_PLANNING_REVIEWED:"true",GARMIN_ACTIVITY_EFFORT_REVIEWED:"true"};
+  assert.equal((await read(reviewed))[0].effort_review_allowed,true);
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(id))),
+    b=>b.toString(16).padStart(2,"0")).join("");
+  const owner={...enabled,GARMIN_PRODUCTION_ACCESS_MODE:"verification",
+    GARMIN_VERIFICATION_ACCOUNT_SHA256S:digest,GARMIN_INTERNAL_COACHING_ENABLED:"true",
+    GARMIN_ACTIVITY_EFFORT_REVIEWED:"true"};
+  assert.equal((await read(owner))[0].effort_review_allowed,true);
+  assert.equal(Object.hasOwn((await read({...owner,GARMIN_INTERNAL_COACHING_ENABLED:"false"}))[0],"effort_review_allowed"),false);
+  assert.equal(Object.hasOwn((await read({...owner,GARMIN_VERIFICATION_ACCOUNT_SHA256S:digest+","+"a".repeat(64)}))[0],"effort_review_allowed"),false);
+  assert.equal(Object.hasOwn((await read({...reviewed,GARMIN_ACTIVITY_METRICS_DISPLAY_REVIEWED:"false"}))[0],"effort_review_allowed"),false);
+  await ingest(f.env.GARMIN_DB,validate({activities:[activity]},null,fields),scopes,now-1,false,null,fields);
+  assert.equal(f.sql.prepare("SELECT performance_json FROM garmin_activities").get().performance_json,null);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_HEALTH"]');
+  assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now,false,null,fields)).accepted,0);
+  assert.equal((await read(enabled)).length,0);
+});

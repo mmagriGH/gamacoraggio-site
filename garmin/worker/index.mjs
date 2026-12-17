@@ -2,6 +2,7 @@
 import { PublicError, json, sha256, currentSeconds } from "../../functions/_lib/garmin-core.js";
 import { normalizedActivity, normalizedPermissions } from "../../functions/_lib/garmin-handlers.js";
 
+import {normalizeActivityMetrics,revalidateActivityMetrics} from "../../functions/_lib/garmin-activity-metrics.mjs";
 import {normalizeHRVMeasurement} from "./hrv-normalized.mjs";
 import {invalidateAccountFlows} from "../../functions/_lib/garmin-device-transfer.mjs";
 
@@ -62,7 +63,7 @@ function health(event,kind) {
 
 // Validate whole envelope before database writes. Reject unknown group shapes,
 // and never follow notification callback URLs. Consent events are handled first.
-export function validate(payload,hrvMapping=null) {
+export function validate(payload,hrvMapping=null,metricsMapping=null) {
   if(!object(payload)||!Object.keys(payload).length) throw new PublicError("Invalid payload",400);
   let total=0;
   const controls=[], data=[];
@@ -92,6 +93,7 @@ export function validate(payload,hrvMapping=null) {
       }
       const item=kind==="activities"?normalizedActivity(event):health(event,kind);
       if(!item) throw new PublicError("Invalid summary",422);
+      if(kind==="activities"&&metricsMapping) item.performance=normalizeActivityMetrics(event,metricsMapping,item.sport);
       data.push({kind,id:event.userId,item});
     }
   }
@@ -111,7 +113,7 @@ export function validate(payload,hrvMapping=null) {
   return {controls,data};
 }
 
-export async function ingest(db,events,permissions,receivedAt=null,granular=false,observe=null) {
+export async function ingest(db,events,permissions,receivedAt=null,granular=false,observe=null,metricsMapping=null) {
   // Queued deliveries carry an authenticated receipt timestamp in seconds.
   // A same-second consent change is ambiguous: deny rather than restore data.
   if(receivedAt!==null&&(!Number.isSafeInteger(receivedAt)||receivedAt<=0||receivedAt>currentSeconds())) throw new Error("Invalid delivery receipt");
@@ -229,9 +231,11 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
         "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET hrv_milliseconds=excluded.hrv_milliseconds,received_at=excluded.received_at WHERE excluded.received_at > garmin_health.received_at")
         .bind(id,hrv.day,hrv.milliseconds,now,...guardArgs);
     } else if(kind==="activities") {
-      statement=db.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at) SELECT ?,?,?,?,?,?,?,?"+guard+
-        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at"+(newer?newer+"garmin_activities.received_at":""))
-        .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,...guardArgs);
+      const reviewed=metricsMapping!==null;
+      const performance=reviewed?revalidateActivityMetrics(item.performance,metricsMapping,item.sport):null;
+      statement=db.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at"+(reviewed?",performance_json":"")+") SELECT ?,?,?,?,?,?,?,?"+(reviewed?",?":"")+guard+
+        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at"+(reviewed?",performance_json=excluded.performance_json":"")+(newer?newer+"garmin_activities.received_at":""))
+        .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,...(reviewed?[performance?JSON.stringify(performance):null]:[]),...guardArgs);
     } else {
       statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,resting_hr,received_at) SELECT ?,?,?,?,?,?"+guard+
         "ON CONFLICT(garmin_user_id,event_kind,observed_date) DO UPDATE SET sleep_seconds=excluded.sleep_seconds,resting_hr=excluded.resting_hr,received_at=excluded.received_at"+(newer?newer+"garmin_health.received_at":""))
