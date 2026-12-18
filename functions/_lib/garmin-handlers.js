@@ -4,6 +4,7 @@ import {
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
   validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
 } from "./garmin-core.js";
+import {activityMetricsMapping,exposeActivityMetrics} from "./garmin-activity-metrics.mjs";
 import {transferSnapshot,checkedGrants,encodeFlow,decodeFlow,commitAuthorizedTransfer,bindFlowAccount,invalidateAccountFlows} from "./garmin-device-transfer.mjs";
 
 const run = async (context, handler, asHtml = false, allowWithdrawal = false) => {
@@ -366,8 +367,9 @@ export const contextData = context => run(context, async ({request,env}) => {
   const hrvReviewed=env.GARMIN_HRV_DISPLAY_REVIEWED==="true";
   const healthColumns="event_kind,observed_date,sleep_seconds,resting_hr"+(hrvReviewed?",hrv_milliseconds":"");
   const healthKinds=hrvReviewed?"('dailies','sleeps','hrv')":"('dailies','sleeps')";
+  const metricsMapping=activityMetricsMapping(env,"display");
   const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
-    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=?"+receiptClause+" ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,...receiptArgs,extended?200:60).all():null,
+    access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr"+(metricsMapping?",performance_json":"")+" FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=?"+receiptClause+" ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,...receiptArgs,extended?200:60).all():null,
     access.healthAllowed?env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN "+healthKinds+receiptClause+" ORDER BY observed_date DESC,event_kind LIMIT ?").bind(conn.garmin_user_id,dayFrom,dayTo,...receiptArgs,extended?(hrvReviewed?96:64):(hrvReviewed?21:14)).all():null,
     access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?"+(retention?" AND started_at>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.cutoff]:[]),...receiptArgs).first():null,
     access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds+(retention?" AND observed_date>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.day]:[]),...receiptArgs).first():null
@@ -377,11 +379,25 @@ export const contextData = context => run(context, async ({request,env}) => {
   await requireOAuthPilotAccount(env,conn.garmin_user_id);
   if(JSON.stringify(before)!==JSON.stringify(after)||!after.some(r=>r.device_hash===hash&&r.access_expires_at>currentSeconds())) return empty(after.some(r=>r.device_hash===hash),state);
   const pilot=requireOAuthPilot(env);
-  return json({connected:true,activities:activities?.results||[],health:health?.results||[],guidance:null,
+  // A distinct explicit attestation for using the reported category in
+  // local effort review. Require existing planning eligibility as well:
+  // reviewed Starter planning or the owner-only single-account verification
+  // gate. Preview, multi-account verification and AI remain separate.
+  const reviewedUses=reviewedGarminUses(env,access,pilot);
+  const internalUses=internalVerificationCoaching(env,access,pilot);
+  const effortReviewAllowed=(reviewedUses.planningAllowed||internalUses.planningAllowed) &&
+    env.GARMIN_ACTIVITY_EFFORT_REVIEWED==="true";
+  const activityRows=(activities?.results||[]).map(row=>{
+    const {performance_json,...basic}=row;
+    const performance=exposeActivityMetrics(performance_json,metricsMapping,row.sport);
+    return performance?{...basic,performance,
+      ...(effortReviewAllowed&&performance.primaryTrainingBenefit?{effort_review_allowed:true}:{})}:basic;
+  });
+  return json({connected:true,activities:activityRows,health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
     wellnessHistoryExtended:access.healthAllowed&&extended,
-    pilotExpiresAt:pilot?.expires??null,reviewedUses:reviewedGarminUses(env,access,pilot),
-    internalVerificationCoaching:internalVerificationCoaching(env,access,pilot)});
+    pilotExpiresAt:pilot?.expires??null,reviewedUses,
+    internalVerificationCoaching:internalUses});
 });
 export const workoutPreview = context => run(context, async ({request,env}) => {
   requireReviewedOAuthAccess(env);
