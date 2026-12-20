@@ -210,11 +210,20 @@ function deliveryLog(fields) {
   try { console.info(JSON.stringify({event:"garmin_ingestion",...fields})); } catch {}
 }
 
+import strava41 from "./strava41.mjs";
+
 export default {
   async scheduled(_controller,env) {
+    if (env.STRAVA_INVITES) {
+      try { await strava41.scheduled(_controller,env); }
+      catch { console.warn("Strava cleanup failed"); }
+    }
     await pruneExpiredGarminRecords(env);
   },
   async fetch(request,env) {
+    if (new URL(request.url).pathname.startsWith("/endurostrength/api/strava/")) {
+      return strava41.fetch(request,env);
+    }
     let stage="route", authenticated=false, counts;
     try {
       const url=new URL(request.url);
