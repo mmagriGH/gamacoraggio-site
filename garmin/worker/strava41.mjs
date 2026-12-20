@@ -4,7 +4,7 @@ export const hash=async s=>hex(await crypto.subtle.digest("SHA-256",new TextEnco
 const random=()=>hex(crypto.getRandomValues(new Uint8Array(32)));
 const valid=s=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
 const headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"};
-const result=status=>Response.json({uploadStatus:status},{headers});
+
 const readScope="activity:read,read";
 const writeScope="activity:read_all,activity:write,read";
 const scopeKey=s=>typeof s==="string"?s.split(/[, ]+/).filter(Boolean).sort().join(","):"";
@@ -41,6 +41,19 @@ export async function limitedJSON42(response,limit){
   }
   return JSON.parse(text+decoder.decode());
  }finally{await reader.cancel();}
+}
+// The device stores only an opaque, seat-bound grant in its Keychain.
+async function grant44(env,seat,value,open=false){
+ const enc=new TextEncoder();
+ const material=await crypto.subtle.importKey("raw",enc.encode(env.STRAVA_PEPPER),"HKDF",false,["deriveKey"]);
+ const key=await crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:enc.encode(seat),info:enc.encode("EnduroStrength Strava auto v1")},material,{name:"AES-GCM",length:256},false,["decrypt","encrypt"]);
+ if(open){
+  const bytes=Uint8Array.from(atob(value),x=>x.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12)},key,bytes.slice(12))));
+ }
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const bytes=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,enc.encode(JSON.stringify(value)));
+ return btoa(String.fromCharCode(...iv,...new Uint8Array(bytes)));
 }
 export default {
  async scheduled(_,env){await env.GARMIN_DB.prepare("DELETE FROM es_strava_attempts WHERE expires<=?").bind(Date.now()).run()},
@@ -80,17 +93,39 @@ export default {
     await db("INSERT INTO es_strava_attempts(state,seat,challenge,expires) VALUES(?,?,?,?)",nonce,seat,challenge,now+300000).run();
     return Response.json({state:nonce},{headers});
    }
+   const link=body.link==="yes"&&mode==="upload";
+   const auto=url.pathname==="/endurostrength/api/strava/auto";
+   let token,athlete,grant;
+   if(auto){
+    if(mode!=="upload"||link||env.STRAVA_EXPORT41!=="YES"||!validWorkout(body,now)||typeof body.grant!=="string")return fail(403);
+    let session;
+    try {session=await grant44(env,seat,body.grant,true)}catch{return fail(403)}
+    athlete=session.athlete;
+    if(session.until<=now||!await db("SELECT seat FROM es_strava_seats WHERE seat=? AND athlete=?",seat,athlete).first())return fail(403);
+    const response=await fetch("https://www.strava.com/oauth/token",{method:"POST",redirect:"error",body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET,refresh_token:session.refresh,grant_type:"refresh_token"})});
+    if(!response.ok)return fail(response.status===400?403:502);
+    token=await limitedJSON42(response,65536);
+    if(!token.refresh_token||!token.access_token)return fail(502);
+    token.athlete={id:session.id};
+    grant=await grant44(env,seat,{...session,refresh:token.refresh_token});
+   }else{
    if(url.pathname!=="/endurostrength/api/strava/exchange"||![state,ticket,verifier].every(valid)||typeof code!=="string"||!code||code.length>512)return fail();
-   if(mode==="upload"&&(env.STRAVA_EXPORT41!=="YES"||!validWorkout(body,now)))return fail(403);
+   if(mode==="upload"&&(env.STRAVA_EXPORT41!=="YES"||(!link&&!validWorkout(body,now))))return fail(403);
    if(!await db("DELETE FROM es_strava_attempts WHERE state=? AND seat=? AND challenge=? AND proof=? AND expires>? RETURNING state",state,seat,await hash(verifier),await hash(ticket+code+":"+mode),now).first())return fail(403);
    const r=await fetch("https://www.strava.com/oauth/token",{method:"POST",redirect:"error",body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET,code,grant_type:"authorization_code"})});
    if(!r.ok)return fail(502);
-   const token=await limitedJSON42(r,65536);
+   token=await limitedJSON42(r,65536);
    if(!Number.isSafeInteger(token.athlete?.id)||typeof token.access_token!=="string"||!token.access_token)return fail(502);
    if(token.scope!==undefined&&modeForScope(token.scope)!==mode)return fail(403);
-   const athlete=await hash(env.STRAVA_PEPPER+":"+token.athlete.id);
+   athlete=await hash(env.STRAVA_PEPPER+":"+token.athlete.id);
    await db("INSERT OR IGNORE INTO es_strava_seats VALUES(?,?)",seat,athlete).run();
    if(!await db("SELECT seat FROM es_strava_seats WHERE seat=? AND athlete=?",seat,athlete).first())return fail(403);
+    if(link){
+      if(!token.refresh_token)return fail(502);
+      return Response.json({grant:await grant44(env,seat,{athlete,id:token.athlete.id,refresh:token.refresh_token,until:now+90*86400000})},{headers});
+    }
+   }
+   const result=uploadStatus=>Response.json({uploadStatus,grant},{headers});
    if(mode==="upload"){
     const workoutHash=await hash(env.STRAVA_PEPPER+":"+seat+":"+body.workoutID);
     const previous=await db("SELECT status FROM es_strava_exports41 WHERE seat=? AND workout_hash=?",seat,workoutHash).first();
@@ -98,12 +133,12 @@ export default {
     // Broad read scope is used only for an owner-specific duplicate check, not
     // to return private records to the app or export them to other providers.
     const start=Math.floor(Date.parse(body.start)/1000);
-    const query=new URLSearchParams({after:String(start-301),before:String(start+301),per_page:"100",page:"1"});
+    const query=new URLSearchParams({after:String(start-(auto?86400:301)),before:String(start+301),per_page:"100",page:"1"});
     const recent=await fetch("https://www.strava.com/api/v3/athlete/activities?"+query,{headers:{Authorization:"Bearer "+token.access_token},redirect:"error"});
     if(!recent.ok)return result("unavailable");
     const rows=await limitedJSON42(recent,2097152);
     if(!Array.isArray(rows)||rows.length>=100||rows.some(a=>a.athlete?.id!==token.athlete.id))return result("unavailable");
-    const status=rows.some(a=>sameExport(a,body))?"duplicate":"pending";
+    const status=rows.some(a=>sameExport(a,body)||(auto&&["weighttraining","workout","yoga","pilates","crossfit"].includes(sportKey(a.sport_type||a.type))&&Date.parse(a.start_date)/1000<=start+300&&Date.parse(a.start_date)/1000+Number(a.elapsed_time)>=start+Number(body.elapsed)-300&&Date.parse(a.start_date)/1000<start+Number(body.elapsed)&&Date.parse(a.start_date)/1000+Number(a.elapsed_time)>start))?"duplicate":"pending";
     // Atomic claim across all devices. An uncertain result remains pending;
     // never blindly retry a non-idempotent external creation.
     const claim=await db("INSERT OR IGNORE INTO es_strava_exports41 VALUES(?,?,?,?) RETURNING status",seat,workoutHash,status,now).first();
