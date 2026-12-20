@@ -4,7 +4,10 @@
 // provider properties; no raw JSON, samples, routes, or derived scores stored.
 const ranges=Object.freeze({
   maximumHeartRate:[1,300], minimumHeartRate:[1,300],
-  activeCalories:[0.01,50000], elevationGainMeters:[0,30000],
+  activeCalories:[0,50000], elevationLossMeters:[0,30000],
+  maxRunCadenceSPM:[1,400], maxCyclingCadenceRPM:[1,300], swimCadenceSPM:[1,300],
+  activeLengths:[0,100000], stepCount:[0,1000000],
+  avgSpeedMPS:[0,100], maxSpeedMPS:[0,100], avgPaceMinKm:[0.01,600], maxPaceMinKm:[0.01,600], elevationGainMeters:[0,30000],
   runCadenceSPM:[1,400], strideLengthMeters:[0.01,10],
   groundContactMilliseconds:[1,2000], groundContactLeftPercent:[0,100],
   verticalOscillationCM:[0.01,100], verticalRatioPercent:[0.01,100],
@@ -28,6 +31,7 @@ function validBenefitMapping(value) {
     Object.values(value.values).every(v=>benefits.includes(v));
 }
 const sportOnly=Object.freeze({
+  maxRunCadenceSPM:"run",maxCyclingCadenceRPM:"ride",swimCadenceSPM:"swim",activeLengths:"swim",
   runCadenceSPM:"run",strideLengthMeters:"run",groundContactMilliseconds:"run",
   groundContactLeftPercent:"run",verticalOscillationCM:"run",verticalRatioPercent:"run",
   runningPowerWatts:"run",cyclingPowerWatts:"ride",cyclingCadenceRPM:"ride",
@@ -73,6 +77,7 @@ function sanitized(record,map,sport,stored=false) {
     const property=stored?key:field;
     if(!own(record,property)) continue;
     const value=record[property], [min,max]=ranges[key];
+    if(["stepCount","activeLengths"].includes(key)&&!Number.isSafeInteger(value)) continue;
     if(typeof value==="number" && Number.isFinite(value) && value>=min && value<=max) result[key]=value;
   }
   if(result.minimumHeartRate!==undefined && result.maximumHeartRate!==undefined && result.minimumHeartRate>result.maximumHeartRate) {

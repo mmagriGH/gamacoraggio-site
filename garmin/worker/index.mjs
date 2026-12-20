@@ -6,6 +6,7 @@ import {normalizeActivityMetrics,revalidateActivityMetrics} from "../../function
 import {normalizeHRVMeasurement} from "./hrv-normalized.mjs";
 import {invalidateAccountFlows} from "../../functions/_lib/garmin-device-transfer.mjs";
 
+const carryFields=new Set(["maximumHeartRate", "activeCalories", "elevationGainMeters", "elevationLossMeters", "runCadenceSPM", "maxRunCadenceSPM", "cyclingCadenceRPM", "maxCyclingCadenceRPM", "swimCadenceSPM", "activeLengths", "stepCount", "avgSpeedMPS", "maxSpeedMPS", "avgPaceMinKm", "maxPaceMinKm"]);
 const MAX_EVENTS=100;
 const GROUPS=new Set(["activities","dailies","sleeps","deregistrations","userPermissionsChange"]);
 const validID=id=>typeof id==="string" && /^[A-Za-z0-9_-]{8,128}$/.test(id);
@@ -72,7 +73,7 @@ export function validate(payload,hrvMapping=null,metricsMapping=null) {
     if((!GROUPS.has(kind)&&!isHRV)||!Array.isArray(events)) throw new PublicError("Unsupported payload group",422);
     total+=events.length;
     if(total>MAX_EVENTS) throw new PublicError("Too many events",413);
-    for(const event of events) {
+    for(let event of events) {
       if(!object(event)||!validID(event.userId)||"callbackURL" in event||"callbackUrl" in event) throw new PublicError("Invalid push event",422);
       if(kind==="deregistrations"||kind==="userPermissionsChange") {
         controls.push({kind,id:event.userId,remaining:kind==="userPermissionsChange"&&Array.isArray(event.permissions)?normalizedPermissions(event.permissions):[]}); continue;
@@ -85,6 +86,13 @@ export function validate(payload,hrvMapping=null,metricsMapping=null) {
         continue;
       }
       if(kind==="activities") {
+        if(metricsMapping && object(event.summary)) {
+          const nested=event.summary;
+          if(("userId" in nested && nested.userId!==event.userId) ||
+             ["activityId","summaryId","activityType","startTimeInSeconds"].some(k=>k in nested && k in event && nested[k]!==event[k]))
+            throw new PublicError("Conflicting activity summary",422);
+          event={...nested,...event};
+        }
         const id=event.summaryId??event.activityId;
         const stamp=event.startTimeInSeconds??event.startTimeInSecondsUTC;
         if(!((typeof id==="string"&&/^[a-zA-Z0-9_-]{1,100}$/.test(id))||
@@ -93,7 +101,10 @@ export function validate(payload,hrvMapping=null,metricsMapping=null) {
       }
       const item=kind==="activities"?normalizedActivity(event):health(event,kind);
       if(!item) throw new PublicError("Invalid summary",422);
-      if(kind==="activities"&&metricsMapping) item.performance=normalizeActivityMetrics(event,metricsMapping,item.sport);
+      if(kind==="activities"&&metricsMapping) {
+        item.performance=normalizeActivityMetrics(event,metricsMapping,item.sport);
+        item.hasMappedInput=Object.entries(metricsMapping).some(([k,f])=>carryFields.has(k)&&Object.hasOwn(event,f));
+      }
       data.push({kind,id:event.userId,item});
     }
   }
@@ -233,8 +244,15 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
     } else if(kind==="activities") {
       const reviewed=metricsMapping!==null;
       const performance=reviewed?revalidateActivityMetrics(item.performance,metricsMapping,item.sport):null;
+      // Only preserve mapped summary measurements for the same activity and sport.
+      // Do not retain withdrawn keys, unrecognized JSON, or stale coaching classifications.
+      const retained=reviewed?Object.keys(metricsMapping).filter(k=>carryFields.has(k)):[];
+      const oldValues=retained.map(k=>"'"+k+"',json_extract(garmin_activities.performance_json,'$."+k+"')").join(",");
+      const merge=oldValues?
+        "CASE WHEN (excluded.sport=garmin_activities.sport OR excluded.sport='unknown') AND json_valid(garmin_activities.performance_json) THEN NULLIF(json_patch(json_patch('{}',json_object("+oldValues+")),COALESCE(excluded.performance_json,'{}')),'{}') ELSE excluded.performance_json END":
+        "excluded.performance_json";
       statement=db.prepare("INSERT INTO garmin_activities (garmin_user_id,external_id,started_at,duration_seconds,sport,distance_meters,mean_hr,received_at"+(reviewed?",performance_json":"")+") SELECT ?,?,?,?,?,?,?,?"+(reviewed?",?":"")+guard+
-        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=excluded.duration_seconds,sport=excluded.sport,distance_meters=excluded.distance_meters,mean_hr=excluded.mean_hr,received_at=excluded.received_at"+(reviewed?",performance_json=excluded.performance_json":"")+(newer?newer+"garmin_activities.received_at":""))
+        "ON CONFLICT(garmin_user_id,external_id) DO UPDATE SET started_at=excluded.started_at,duration_seconds=COALESCE(excluded.duration_seconds,garmin_activities.duration_seconds),sport=COALESCE(NULLIF(excluded.sport,'unknown'),garmin_activities.sport),distance_meters=COALESCE(excluded.distance_meters,garmin_activities.distance_meters),mean_hr=COALESCE(excluded.mean_hr,garmin_activities.mean_hr),received_at=excluded.received_at"+(reviewed?",performance_json="+merge:"")+(newer?newer+"garmin_activities.received_at":""))
         .bind(id,item.eventId,item.stamp,item.duration,item.sport,item.distance,item.heart,now,...(reviewed?[performance?JSON.stringify(performance):null]:[]),...guardArgs);
     } else {
       statement=db.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,resting_hr,received_at) SELECT ?,?,?,?,?,?"+guard+
@@ -242,7 +260,12 @@ export async function ingest(db,events,permissions,receivedAt=null,granular=fals
         .bind(id,kind,item.day,item.sleep,item.resting,now,...guardArgs);
     }
     const result=await statement.run();
-    if(result.meta?.changes===1) {accepted++;report(kind,"accepted");}
+    if(result.meta?.changes===1) {
+      accepted++;report(kind,"accepted");
+      if(kind==="activities" && metricsMapping) {
+        report(kind,item.performance?"metrics_normalized":item.hasMappedInput?"metrics_filtered":"metrics_absent");
+      }
+    }
     else ignore(kind,"write_guard_or_non_newer_receipt");
   }
   return {accepted,ignored,consentEvents};

@@ -893,8 +893,34 @@ test("reviewed activity metrics persist behind consent, receipt, and display gat
   assert.equal(Object.hasOwn((await read({...owner,GARMIN_VERIFICATION_ACCOUNT_SHA256S:digest+","+"a".repeat(64)}))[0],"effort_review_allowed"),false);
   assert.equal(Object.hasOwn((await read({...reviewed,GARMIN_ACTIVITY_METRICS_DISPLAY_REVIEWED:"false"}))[0],"effort_review_allowed"),false);
   await ingest(f.env.GARMIN_DB,validate({activities:[activity]},null,fields),scopes,now-1,false,null,fields);
-  assert.equal(f.sql.prepare("SELECT performance_json FROM garmin_activities").get().performance_json,null);
+  assert.deepEqual(JSON.parse(f.sql.prepare("SELECT performance_json FROM garmin_activities").get().performance_json),{runCadenceSPM:166});
   f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_HEALTH"]');
   assert.equal((await ingest(f.env.GARMIN_DB,events,scopes,now,false,null,fields)).accepted,0);
   assert.equal((await read(enabled)).length,0);
+});
+
+const summaryFields={"maximumHeartRate": "maxHeartRateInBeatsPerMinute", "activeCalories": "activeKilocalories", "elevationGainMeters": "totalElevationGainInMeters", "elevationLossMeters": "totalElevationLossInMeters", "runCadenceSPM": "averageRunCadenceInStepsPerMinute", "maxRunCadenceSPM": "maxRunCadenceInStepsPerMinute", "cyclingCadenceRPM": "averageBikeCadenceInRoundsPerMinute", "maxCyclingCadenceRPM": "maxBikeCadenceInRoundsPerMinute", "swimCadenceSPM": "averageSwimCadenceInStrokesPerMinute", "activeLengths": "numberOfActiveLengths", "stepCount": "steps", "avgSpeedMPS": "averageSpeedInMetersPerSecond", "maxSpeedMPS": "maxSpeedInMetersPerSecond", "avgPaceMinKm": "averagePaceInMinutesPerKilometer", "maxPaceMinKm": "maxPaceInMinutesPerKilometer"};
+test("Build 33 summary ingestion, partial correction, duplicate and strength isolation", async t=>{
+  const f=await authorizedFixture(t), db=f.env.GARMIN_DB;
+  f.sql.exec(readFileSync(new URL("../activity-metrics-migration.sql",import.meta.url),"utf8"));
+  const now=Math.floor(Date.now()/1000);
+  const put=(a,n)=>ingest(db,validate({activities:[a]},null,summaryFields),scopes,now+n,false,null,summaryFields);
+  const row=()=>JSON.parse(f.sql.prepare("SELECT performance_json FROM garmin_activities WHERE external_id=?").get(activity.summaryId).performance_json);
+  await put({...activity,averageRunCadenceInStepsPerMinute:162,maxHeartRateInBeatsPerMinute:178,totalElevationLossInMeters:0},-5);
+  await put({...activity,summaryId:"strength_2",activityType:"STRENGTH_TRAINING",steps:42},-4);
+  await put({...activity,averageRunCadenceInStepsPerMinute:165},-3);
+  await put({...activity,averageRunCadenceInStepsPerMinute:123},-3);
+  assert.deepEqual(row(),{runCadenceSPM:165,maximumHeartRate:178,elevationLossMeters:0});
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM garmin_activities").get().n,2);
+  const env={...f.env,GARMIN_ACTIVITY_METRICS_REVIEWED:"true",GARMIN_ACTIVITY_METRICS_DISPLAY_REVIEWED:"true",GARMIN_ACTIVITY_METRICS_FIELDS:JSON.stringify(summaryFields)};
+  const records=(await (await contextData({request:f.request,env})).json()).activities;
+  assert.deepEqual(records.find(a=>a.external_id===activity.summaryId).performance,row());
+});
+test("Build 33 nested summaries and sport filters",()=>{
+  const parse=summary=>validate({activities:[{userId:id,summary}]},null,summaryFields).data[0].item.performance;
+  const sample={...activity,averageBikeCadenceInRoundsPerMinute:84,maxBikeCadenceInRoundsPerMinute:103,
+    averageSwimCadenceInStrokesPerMinute:30,numberOfActiveLengths:20,steps:1.5,activeKilocalories:0,maxSpeedInMetersPerSecond:Infinity};
+  assert.deepEqual(parse({...sample,activityType:"CYCLING"}),{cyclingCadenceRPM:84,maxCyclingCadenceRPM:103,activeCalories:0});
+  assert.deepEqual(parse({...sample,activityType:"LAP_SWIMMING"}),{swimCadenceSPM:30,activeLengths:20,activeCalories:0});
+  assert.throws(()=>parse({...sample,userId:"wrong_user"}));
 });
