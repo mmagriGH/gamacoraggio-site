@@ -3,7 +3,7 @@ const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,"0")).joi
 export const hash=async s=>hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s)));
 const random=()=>hex(crypto.getRandomValues(new Uint8Array(32)));
 const valid=s=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
-const headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"};
+const headers={"X-ES-Revision":"51","Cache-Control":"no-store","Referrer-Policy":"no-referrer"};
 
 const readScope="activity:read,read";
 const writeScope="activity:read_all,activity:write,read";
@@ -36,11 +36,11 @@ export async function limitedJSON42(response,limit){
    const {done,value}=await reader.read();
    if(done)break;
    used+=value.byteLength;
-   if(used>limit)throw Error("Provider response too large");
+   if(used>limit){await reader.cancel();throw Error("Provider response too large");}
    text+=decoder.decode(value,{stream:true});
   }
   return JSON.parse(text+decoder.decode());
- }finally{await reader.cancel();}
+ }finally{try{reader.releaseLock()}catch{}}
 }
 // The device stores only an opaque, seat-bound grant in its Keychain.
 async function grant44(env,seat,value,open=false){
@@ -58,9 +58,11 @@ async function grant44(env,seat,value,open=false){
 export default {
  async scheduled(_,env){await env.GARMIN_DB.prepare("DELETE FROM es_strava_attempts WHERE expires<=?").bind(Date.now()).run()},
  async fetch(req,env){
+  let stage="S00";
+  const unavailable=()=>Response.json({error:"pilot unavailable"},{status:503,headers:{...headers,"X-ES-Stage":stage}});
   try{
    const url=new URL(req.url), q=url.searchParams, now=Date.now();
-   if(url.origin!==host||!env.STRAVA_INVITES||!env.STRAVA_SECRET||!env.STRAVA_PEPPER)return fail(503);
+   if(url.origin!==host||!env.STRAVA_INVITES||!env.STRAVA_SECRET||!env.STRAVA_PEPPER)return unavailable();
    const db=(sql,...args)=>env.GARMIN_DB.prepare(sql).bind(...args);
    if(url.pathname==="/endurostrength/api/strava/callback"&&req.method==="GET"){
     const state=q.get("state"),code=q.get("code"),mode=modeForScope(q.get("scope"));
@@ -76,8 +78,11 @@ export default {
    const invite=req.headers.get("Authorization")?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
    const list=JSON.parse(env.STRAVA_INVITES);
    if(!invite||!Array.isArray(list)||list.length>10||!list.every(valid))return fail(403);
-   const seat=await hash(invite);
-   if(!list.includes(seat))return fail(403);
+   const binding=await hash(invite);
+   const beta=!list.includes(binding);
+   let seat=binding;
+   const approved=new Set((env.STRAVA_ATHLETES49||"").split(",").map(x=>x.trim()).filter(x=>/^[1-9][0-9]{0,15}$/.test(x)));
+   if(beta && (req.headers.get("X-ES-Pilot")!=="49" || !approved.size || approved.size>10))return fail(403);
    if(!req.body)return fail();
    const reader=req.body.getReader(),chunks=[];let received=0;
    for(;;){const {value,done}=await reader.read();if(done)break;received+=value.byteLength;
@@ -90,51 +95,99 @@ export default {
    if(body.operation!==undefined&&body.operation!=="upload")return fail();
    if(url.pathname==="/endurostrength/api/strava/begin"&&valid(challenge)){
     const nonce=random();
+    if(beta){
+     // Bound outstanding unauthenticated attempts independently of legacy access.
+     const result=await db("INSERT INTO es_strava_attempts(state,seat,challenge,expires) SELECT ?,?,?,? WHERE (SELECT count(*) FROM es_strava_attempts WHERE expires>?)<40",nonce,seat,challenge,now+300000,now).run();
+     if(!(result.meta?.changes??result.changes))return fail(429);
+     return Response.json({state:nonce},{headers});
+    }
     await db("INSERT INTO es_strava_attempts(state,seat,challenge,expires) VALUES(?,?,?,?)",nonce,seat,challenge,now+300000).run();
     return Response.json({state:nonce},{headers});
    }
    const link=body.link==="yes"&&mode==="upload";
    const auto=url.pathname==="/endurostrength/api/strava/auto";
+   const sync=url.pathname==="/endurostrength/api/strava/sync";
    let token,athlete,grant;
-   if(auto){
-    if(mode!=="upload"||link||env.STRAVA_EXPORT41!=="YES"||!validWorkout(body,now)||typeof body.grant!=="string")return fail(403);
+   stage="S20"; if(auto||sync){
+    if(sync&&(mode!=="read"||typeof body.grant!=="string"||Object.keys(body).length!==1))return fail(403);
+    if(auto&&(mode!=="upload"||link||env.STRAVA_EXPORT41!=="YES"||!validWorkout(body,now)||typeof body.grant!=="string"))return fail(403);
     let session;
     try {session=await grant44(env,seat,body.grant,true)}catch{return fail(403)}
+    if(beta){
+     if(!approved.has(String(session.id))||!valid(session.seat49))return fail(403);
+     seat=session.seat49;
+    }else if(session.seat49)return fail(403);
+    if(auto&&session.readOnly)return fail(403);
     athlete=session.athlete;
     if(session.until<=now||!await db("SELECT seat FROM es_strava_seats WHERE seat=? AND athlete=?",seat,athlete).first())return fail(403);
-    const response=await fetch("https://www.strava.com/oauth/token",{method:"POST",redirect:"error",body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET,refresh_token:session.refresh,grant_type:"refresh_token"})});
-    if(!response.ok)return fail(response.status===400?403:502);
+    const response=await fetch("https://www.strava.com/api/v3/oauth/token",{method:"POST",redirect:"manual",headers:{Accept:"application/json","Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET.trim(),refresh_token:session.refresh,grant_type:"refresh_token"}).toString()});
+    if(!response.ok)return fail([400,401,403].includes(response.status)?403:response.status===429?429:502);
     token=await limitedJSON42(response,65536);
     if(!token.refresh_token||!token.access_token)return fail(502);
     token.athlete={id:session.id};
-    grant=await grant44(env,seat,{...session,refresh:token.refresh_token});
+    grant=await grant44(env,binding,{...session,refresh:token.refresh_token});
    }else{
    if(url.pathname!=="/endurostrength/api/strava/exchange"||![state,ticket,verifier].every(valid)||typeof code!=="string"||!code||code.length>512)return fail();
    if(mode==="upload"&&(env.STRAVA_EXPORT41!=="YES"||(!link&&!validWorkout(body,now))))return fail(403);
-   if(!await db("DELETE FROM es_strava_attempts WHERE state=? AND seat=? AND challenge=? AND proof=? AND expires>? RETURNING state",state,seat,await hash(verifier),await hash(ticket+code+":"+mode),now).first())return fail(403);
-   const r=await fetch("https://www.strava.com/oauth/token",{method:"POST",redirect:"error",body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET,code,grant_type:"authorization_code"})});
-   if(!r.ok)return fail(502);
-   token=await limitedJSON42(r,65536);
-   if(!Number.isSafeInteger(token.athlete?.id)||typeof token.access_token!=="string"||!token.access_token)return fail(502);
+   stage="S10"; const consumed=await db("DELETE FROM es_strava_attempts WHERE state=? AND seat=? AND challenge=? AND proof=? AND expires>?",state,seat,await hash(verifier),await hash(ticket+code+":"+mode),now).run();
+   if((consumed.meta?.changes??consumed.changes)!==1)return fail(403);
+   stage="S30"; const options={method:"POST",redirect:"manual",headers:{Accept:"application/json","Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:"304163",client_secret:env.STRAVA_SECRET.trim(),code,grant_type:"authorization_code"}).toString()};
+   let r;
+   try {
+    r=await fetch("https://www.strava.com/api/v3/oauth/token",options);
+   } catch(e) {
+    const m=String(e?.message||"");
+    stage=/dns|resolve host/i.test(m)?"S34":/tls|ssl|certificate/i.test(m)?"S35":/subrequest/i.test(m)?"S36":e instanceof TypeError?"S31":"S32";
+    return unavailable();
+   }
+   if(r.status>=300&&r.status<400){stage="S33";return unavailable()}
+   if(!r.ok){
+    if(r.status===429)return fail(429);
+    stage=({400:"S40",401:"S41",403:"S42"})[r.status] || (r.status>=500?"S43":"S44");
+    if(r.status===400||r.status===401){
+     try{
+      const err=await limitedJSON42(r,8192);
+      const fields=Array.isArray(err?.errors)?err.errors.map(x=>x?.field):[];
+      if(fields.includes("client_secret")||fields.includes("client_id"))stage="S45";
+      else if(fields.includes("code"))stage="S46";
+      else if(err?.error==="invalid_client" || (Array.isArray(err?.errors)&&err.errors.some(x=>/^client|^application/i.test(String(x?.resource)))))stage="S60";
+      else if(err?.error==="invalid_grant")stage="S61";
+      else if(/authorization error/i.test(String(err?.message)))stage="S62";
+      else if(r.status===401)stage="S63";
+     }catch{stage=/text\/html/i.test(r.headers.get("content-type")||"")?"S64":"S65"}
+    }
+    return unavailable();
+   }
+   stage="S12"; token=await limitedJSON42(r,65536);
+   if(!Number.isSafeInteger(token.athlete?.id)||typeof token.access_token!=="string"||!token.access_token){stage="S47";return unavailable()}
    if(token.scope!==undefined&&modeForScope(token.scope)!==mode)return fail(403);
-   athlete=await hash(env.STRAVA_PEPPER+":"+token.athlete.id);
-   await db("INSERT OR IGNORE INTO es_strava_seats VALUES(?,?)",seat,athlete).run();
-   if(!await db("SELECT seat FROM es_strava_seats WHERE seat=? AND athlete=?",seat,athlete).first())return fail(403);
-    if(link){
+   stage="S13"; athlete=await hash(env.STRAVA_PEPPER+":"+token.athlete.id);
+   if(beta){
+    if(!approved.has(String(token.athlete.id)))return fail(403);
+    const existing=await db("SELECT seat FROM es_strava_seats WHERE athlete=?",athlete).first();
+    seat=existing?.seat??await hash("pilot49:"+athlete);
+    if(!existing&&(await db("SELECT count(*) AS n FROM es_strava_seats").first()).n>=10)return fail(409);
+   }
+   stage="S14";
+   try { await db("INSERT OR IGNORE INTO es_strava_seats VALUES(?,?)",seat,athlete).run(); }
+   catch(e){if(beta&&/\bfull\b/.test(String(e?.message)))return fail(409);throw e}
+   stage="S15"; if(!await db("SELECT seat FROM es_strava_seats WHERE seat=? AND athlete=?",seat,athlete).first())return fail(403);
+    stage="S16"; if(link||(mode==="read"&&body.remember==="yes")){
       if(!token.refresh_token)return fail(502);
-      return Response.json({grant:await grant44(env,seat,{athlete,id:token.athlete.id,refresh:token.refresh_token,until:now+90*86400000})},{headers});
+      grant=await grant44(env,binding,{readOnly:!link,...(beta?{seat49:seat}:{}),athlete,id:token.athlete.id,refresh:token.refresh_token,until:now+90*86400000});
+      if(link)return Response.json({grant},{headers});
     }
    }
    const result=uploadStatus=>Response.json({uploadStatus,grant},{headers});
    if(mode==="upload"){
-    const workoutHash=await hash(env.STRAVA_PEPPER+":"+seat+":"+body.workoutID);
+    stage="S21"; const workoutHash=await hash(env.STRAVA_PEPPER+":"+seat+":"+body.workoutID);
     const previous=await db("SELECT status FROM es_strava_exports41 WHERE seat=? AND workout_hash=?",seat,workoutHash).first();
     if(previous)return result(previous.status==="pending"?"pending":"duplicate");
     // Broad read scope is used only for an owner-specific duplicate check, not
     // to return private records to the app or export them to other providers.
     const start=Math.floor(Date.parse(body.start)/1000);
     const query=new URLSearchParams({after:String(start-(auto?86400:301)),before:String(start+301),per_page:"100",page:"1"});
-    const recent=await fetch("https://www.strava.com/api/v3/athlete/activities?"+query,{headers:{Authorization:"Bearer "+token.access_token},redirect:"error"});
+    const recent=await fetch("https://www.strava.com/api/v3/athlete/activities?"+query,{headers:{Authorization:"Bearer "+token.access_token},redirect:"manual"});
     if(!recent.ok)return result("unavailable");
     const rows=await limitedJSON42(recent,2097152);
     if(!Array.isArray(rows)||rows.length>=100||rows.some(a=>a.athlete?.id!==token.athlete.id))return result("unavailable");
@@ -145,26 +198,37 @@ export default {
     if(!claim){const current=await db("SELECT status FROM es_strava_exports41 WHERE seat=? AND workout_hash=?",seat,workoutHash).first();return result(current?.status==="pending"?"pending":"duplicate");}
     if(status==="duplicate")return result("duplicate");
     try {
-     const upload=await fetch("https://www.strava.com/api/v3/activities",{method:"POST",redirect:"error",
+     const upload=await fetch("https://www.strava.com/api/v3/activities",{method:"POST",redirect:"manual",
        headers:{Authorization:"Bearer "+token.access_token},body:new URLSearchParams({
        name:body.name,sport_type:body.sport,start_date_local:body.start,elapsed_time:body.elapsed,visibility:"only_me"})});
      if(!upload.ok)return result("pending");
      const created=await limitedJSON42(upload,524288);
      if(!Number.isSafeInteger(created.id)||created.athlete?.id!==token.athlete.id)return result("pending");
      await db("UPDATE es_strava_exports41 SET status='created' WHERE seat=? AND workout_hash=?",seat,workoutHash).run();
-     return result("created");
+     return Response.json({uploadStatus:created.visibility==="only_me"?"created":"privacy",
+       activityID:String(created.id),grant},{headers});
     }catch{return result("pending");}
    }
-   const a=await fetch("https://www.strava.com/api/v3/athlete/activities?per_page=10",{headers:{Authorization:"Bearer "+token.access_token},redirect:"error"});
-   if(!a.ok)return fail(a.status===429?429:502);
-   const rows=await limitedJSON42(a,524288);
-   if(!Array.isArray(rows)||rows.length>10)return fail(502);
-   const activities=rows.filter(x=>x.athlete?.id===token.athlete.id&&x.visibility==="everyone"&&Number.isSafeInteger(x.id)
+   // Persist the rotated grant even when the subsequent activities read fails.
+   try {
+   stage="S17"; const a=await fetch("https://www.strava.com/api/v3/athlete/activities?per_page=10",{headers:{Authorization:"Bearer "+token.access_token},redirect:"manual"});
+   if(!a.ok){
+    if(grant)return Response.json({grant,readError:a.status},{headers});
+    if(a.status===429)return fail(429);
+    stage=({401:"S51",403:"S52"})[a.status] || (a.status>=500?"S53":a.status>=300&&a.status<400?"S54":"S55");
+    return unavailable();
+   }
+   stage="S18"; const rows=await limitedJSON42(a,524288);
+   if(!Array.isArray(rows)||rows.length>10){stage="S56";throw Error("activities")}
+   stage="S19"; const activities=rows.filter(x=>x.athlete?.id===token.athlete.id&&x.visibility==="everyone"&&Number.isSafeInteger(x.id)
     &&typeof(x.sport_type||x.type)==="string"&&(x.sport_type||x.type).length<100&&x.start_date?.length<=64&&Number.isSafeInteger(x.moving_time)&&x.moving_time>=0&&Number.isFinite(Date.parse(x.start_date)))
     .map(x=>({id:String(x.id),sport:x.sport_type||x.type,seconds:x.moving_time,date:x.start_date,
      ...(Number.isSafeInteger(x.elapsed_time)&&x.elapsed_time>0?{elapsedSeconds:x.elapsed_time}:{}),
      ...(typeof x.device_name==="string"?{deviceName:x.device_name.slice(0,100)}:{})}));
-   return Response.json({activities},{headers});
-  }catch{return fail(503)}
+   return Response.json({activities,grant},{headers});
+   }catch{
+    return grant?Response.json({grant,readError:502},{headers}):unavailable();
+   }
+  }catch{return unavailable()}
  }
 }
