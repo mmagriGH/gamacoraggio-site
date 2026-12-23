@@ -2,7 +2,7 @@ import {
   callbackURL, GARMIN_AUTHORIZE, GARMIN_USER_ID, GARMIN_PERMISSIONS, GARMIN_REVOKE,
   currentSeconds, PublicError, json, html, handleError, requireReady, randomSecret,
   deviceHash, seal, unseal, pkceChallenge, tokenRequest, garminAuthorized, connected,
-  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
+  validAccessToken, deleteExpiredFlows, authenticateWebhook, safePositiveNumber, requireOAuthPilot, requireOAuthPilotAccount, retentionPolicy, wellnessRetentionPolicy, requireReviewedOAuthAccess, productionAccessSettings
 } from "./garmin-core.js";
 import {activityMetricsMapping,exposeActivityMetrics} from "./garmin-activity-metrics.mjs";
 import {transferSnapshot,checkedGrants,encodeFlow,decodeFlow,commitAuthorizedTransfer,bindFlowAccount,invalidateAccountFlows} from "./garmin-device-transfer.mjs";
@@ -359,7 +359,12 @@ export const contextData = context => run(context, async ({request,env}) => {
   const retention=retentionPolicy(env,now);
   const historyDays=Math.min(extended?30:7,retention?.days??30);
   const from=now-historyDays*86400;
-  const dayFrom=new Date((now-(retention?.days??30)*86400)*1000).toISOString().slice(0,10);
+  const wellnessRetention=wellnessRetentionPolicy(env,now);
+  const longWellness=extended&&(wellnessRetention?.days??0)>30;
+  const wellnessDays=longWellness?wellnessRetention.days:Math.min(28,retention?.days??30);
+  const dayFrom=longWellness?wellnessRetention.day:new Date((now-(retention?.days??30)*86400)*1000).toISOString().slice(0,10);
+  const wellnessReceiptClause=wellnessRetention?" AND received_at>=?":"";
+  const wellnessReceiptArgs=wellnessRetention?[wellnessRetention.cutoff]:[];
   const receiptClause=retention?" AND received_at>=?":"";
   const receiptArgs=retention?[retention.cutoff]:[];
   const dayTo=new Date((now+86400)*1000).toISOString().slice(0,10);
@@ -370,9 +375,9 @@ export const contextData = context => run(context, async ({request,env}) => {
   const metricsMapping=activityMetricsMapping(env,"display");
   const [activities,health,activityDelivery,healthDelivery]=await Promise.all([
     access.activityAllowed?env.GARMIN_DB.prepare("SELECT external_id,started_at,duration_seconds,sport,distance_meters,mean_hr"+(metricsMapping?",performance_json":"")+" FROM garmin_activities WHERE garmin_user_id=? AND started_at>=? AND started_at<=?"+receiptClause+" ORDER BY started_at DESC,external_id LIMIT ?").bind(conn.garmin_user_id,from,now,...receiptArgs,extended?200:60).all():null,
-    access.healthAllowed?env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN "+healthKinds+receiptClause+" ORDER BY observed_date DESC,event_kind LIMIT ?").bind(conn.garmin_user_id,dayFrom,dayTo,...receiptArgs,extended?(hrvReviewed?96:64):(hrvReviewed?21:14)).all():null,
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT "+healthColumns+" FROM garmin_health WHERE garmin_user_id=? AND observed_date>=? AND observed_date<=? AND event_kind IN "+healthKinds+wellnessReceiptClause+" ORDER BY observed_date DESC,event_kind LIMIT ?").bind(conn.garmin_user_id,dayFrom,dayTo,...wellnessReceiptArgs,longWellness?(wellnessDays+1)*(hrvReviewed?3:2):(extended?(hrvReviewed?96:64):(hrvReviewed?21:14))).all():null,
     access.activityAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_activities WHERE garmin_user_id=?"+(retention?" AND started_at>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.cutoff]:[]),...receiptArgs).first():null,
-    access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds+(retention?" AND observed_date>=?":"")+receiptClause).bind(conn.garmin_user_id,...(retention?[retention.day]:[]),...receiptArgs).first():null
+    access.healthAllowed?env.GARMIN_DB.prepare("SELECT COUNT(*) AS total, MAX(received_at) AS latest FROM garmin_health WHERE garmin_user_id=? AND event_kind IN "+healthKinds+(wellnessRetention?" AND observed_date>=?":"")+wellnessReceiptClause).bind(conn.garmin_user_id,...(wellnessRetention?[wellnessRetention.day]:[]),...wellnessReceiptArgs).first():null
   ]);
   // Suppress results if consent/linkage changed while the queries ran.
   const after=await snapshot();
@@ -396,6 +401,7 @@ export const contextData = context => run(context, async ({request,env}) => {
   return json({connected:true,activities:activityRows,health:health?.results||[],guidance:null,
     delivery:deliverySummary(activityDelivery,healthDelivery),access,ingestionState:state,activityHistoryWindowDays:historyDays,
     wellnessHistoryExtended:access.healthAllowed&&extended,
+    wellnessHistoryWindowDays:access.healthAllowed?wellnessDays:0,
     pilotExpiresAt:pilot?.expires??null,reviewedUses,
     internalVerificationCoaching:internalUses});
 });

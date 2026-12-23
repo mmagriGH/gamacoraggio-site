@@ -90,6 +90,14 @@ export default {
    const bytes=new Uint8Array(received);let offset=0;
    for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
    const body=JSON.parse(new TextDecoder().decode(bytes));
+   // Reject unknown or nested data at the boundary, including exercise results.
+   if(!body||typeof body!=="object"||Array.isArray(body)||Object.values(body).some(v=>typeof v!=="string"))return fail();
+   const summary=["workoutID","name","sport","start","elapsed","visibility"];
+   const allowed=url.pathname==="/endurostrength/api/strava/begin"?["challenge"]:
+     url.pathname==="/endurostrength/api/strava/sync"?["grant"]:
+     url.pathname==="/endurostrength/api/strava/auto"?["grant","operation",...summary]:
+     url.pathname==="/endurostrength/api/strava/exchange"?["state","verifier","ticket","code","remember","link","operation",...summary]:[];
+   if(Object.keys(body).some(k=>!allowed.includes(k)))return fail();
    const {challenge,state,verifier,ticket,code}=body;
    const mode=body.operation==="upload"?"upload":"read";
    if(body.operation!==undefined&&body.operation!=="upload")return fail();
@@ -105,6 +113,8 @@ export default {
     return Response.json({state:nonce},{headers});
    }
    const link=body.link==="yes"&&mode==="upload";
+   if(url.pathname==="/endurostrength/api/strava/exchange" &&
+      (link||mode==="read") && summary.some(k=>Object.hasOwn(body,k)))return fail();
    const auto=url.pathname==="/endurostrength/api/strava/auto";
    const sync=url.pathname==="/endurostrength/api/strava/sync";
    let token,athlete,grant;

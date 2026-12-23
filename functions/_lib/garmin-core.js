@@ -130,6 +130,20 @@ export function retentionPolicy(env,now=currentSeconds()) {
   const days=Number(env.GARMIN_RETENTION_DAYS),cutoff=now-days*86400;
   return {days,cutoff,day:new Date(cutoff*1000).toISOString().slice(0,10)};
 }
+// Explicit review for extended normalized daily wellness retention only.
+// No activity, raw payload, OAuth or export policy is widened.
+export function wellnessRetentionPolicy(env,now=currentSeconds()) {
+  const base=retentionPolicy(env,now);
+  if(!base || env.GARMIN_LONG_WELLNESS_HISTORY_REVIEWED!=="true" ||
+     env.GARMIN_EXTENDED_HISTORY_REVIEWED!=="true" ||
+     env.GARMIN_WELLNESS_DISPLAY_REVIEWED!=="true" ||
+     env.GARMIN_RECOVERY_REVIEWED!=="true" ||
+     !/^(90|365)$/.test(env.GARMIN_WELLNESS_RETENTION_DAYS||"")) return base;
+  const days=Number(env.GARMIN_WELLNESS_RETENTION_DAYS);
+  const cutoff=now-days*86400;
+  const day=new Date((now-(days-1)*86400)*1000).toISOString().slice(0,10);
+  return {days,cutoff,day};
+}
 function bytesToB64(bytes) {
   let value="";
   for(let i=0;i<bytes.length;i+=8192) value+=String.fromCharCode(...bytes.subarray(i,i+8192));

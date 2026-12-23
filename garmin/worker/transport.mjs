@@ -1,6 +1,6 @@
 // Generic, configurable delivery transport. No vendor network ranges, credentials,
 // restricted specifications, or real notification examples belong in this file.
-import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy,productionAccessSettings,requireProductionAccount} from "../../functions/_lib/garmin-core.js";
+import {PublicError,json,handleError,seal,unseal,currentSeconds,sha256,retentionPolicy,wellnessRetentionPolicy,productionAccessSettings,requireProductionAccount} from "../../functions/_lib/garmin-core.js";
 import {activityMetricsMapping} from "../../functions/_lib/garmin-activity-metrics.mjs";
 import {authenticate,readiness,validate,ingest} from "./index.mjs";
 
@@ -163,11 +163,12 @@ export async function pruneExpiredGarminRecords(env,now=currentSeconds()) {
   const policy=retentionPolicy(env,now);
   if(!policy) return {enabled:false};
   if(!env.GARMIN_DB) throw new PublicError("Garmin retention configuration is invalid",503);
-  const {cutoff,day}=policy;
+  const {cutoff}=policy;
+  const wellness=wellnessRetentionPolicy(env,now);
   const results=await env.GARMIN_DB.batch([
     env.GARMIN_DB.prepare("DELETE FROM garmin_oauth_flows WHERE expires_at<=?").bind(now),
     env.GARMIN_DB.prepare("DELETE FROM garmin_activities WHERE started_at<? OR received_at<?").bind(cutoff,cutoff),
-    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE observed_date<? OR received_at<?").bind(day,cutoff)
+    env.GARMIN_DB.prepare("DELETE FROM garmin_health WHERE observed_date<? OR received_at<?").bind(wellness.day,wellness.cutoff)
   ]);
   if(results.some(r=>r.success===false)) throw new Error("Garmin retention cleanup failed");
   return {enabled:true};

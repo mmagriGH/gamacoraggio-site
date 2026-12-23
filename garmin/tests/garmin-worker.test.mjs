@@ -924,3 +924,34 @@ test("Build 33 nested summaries and sport filters",()=>{
   assert.deepEqual(parse({...sample,activityType:"LAP_SWIMMING"}),{swimCadenceSPM:30,activeLengths:20,activeCalories:0});
   assert.throws(()=>parse({...sample,userId:"wrong_user"}));
 });
+
+test("reviewed 90/365-day wellness history is isolated from activity retention, and reversible",async t=>{
+  const f=await authorizedFixture(t);
+  const now=Math.floor(Date.now()/1000);
+  const day=n=>new Date((now-n*86400)*1000).toISOString().slice(0,10);
+  const env={...f.env,GARMIN_EXTENDED_HISTORY_REVIEWED:"true",
+    GARMIN_LONG_WELLNESS_HISTORY_REVIEWED:"true",GARMIN_WELLNESS_RETENTION_DAYS:"365"};
+  const insert=f.sql.prepare("INSERT INTO garmin_health (garmin_user_id,event_kind,observed_date,sleep_seconds,received_at) VALUES (?,'sleeps',?,?,?)");
+  for(let i=0;i<366;i++)insert.run(id,day(i),25200,now-i*86400);
+  await ingest(f.env.GARMIN_DB,validate({activities:[
+    {...activity,summaryId:"old_activity",startTimeInSeconds:now-75*86400}
+  ]}),scopes);
+  const read=async env=>(await (await contextData({request:f.request,env})).json());
+  const annual=await read(env);
+  assert.equal(annual.wellnessHistoryWindowDays,365);
+  assert.equal(annual.health.length,365);
+  assert.equal(annual.activities.length,0);
+  const ninety=await read({...env,GARMIN_WELLNESS_RETENTION_DAYS:"90"});
+  assert.equal(ninety.health.length,90);
+  assert.equal(ninety.wellnessHistoryWindowDays,90);
+  const off={...env,GARMIN_LONG_WELLNESS_HISTORY_REVIEWED:"false"};
+  assert.equal((await read(off)).health.length,31);
+  const {pruneExpiredGarminRecords}=await import("../worker/transport.mjs");
+  await pruneExpiredGarminRecords(env,now);
+  assert.equal(f.count("garmin_health"),365);
+  assert.equal(f.count("garmin_activities"),0);
+  await pruneExpiredGarminRecords(off,now);
+  assert.equal(f.count("garmin_health"),31);
+  f.sql.prepare("UPDATE garmin_connections SET permissions_json=?").run('["FIXTURE_ACTIVITY"]');
+  assert.equal((await read(env)).health.length,0);
+});
